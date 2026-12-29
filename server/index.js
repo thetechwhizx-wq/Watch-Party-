@@ -50,6 +50,8 @@ function roomPeersSummary(room) {
     id: p.id,
     name: p.name,
     kind: p.kind,
+    ready: !!p.ready,
+    fileDuration: Number.isFinite(p.fileDuration) && p.fileDuration > 0 ? p.fileDuration : 0,
     streaming: !!(room.stream && room.stream.hostId === p.id)
   }));
 }
@@ -239,7 +241,7 @@ wss.on('connection', ws => {
         }
       }
 
-      peer = { id: peerId, clientId, ws, name, kind, replaced: false };
+      peer = { id: peerId, clientId, ws, name, kind, replaced: false, ready: false, fileDuration: 0 };
       room.peers.set(peerId, peer);
 
       // Welcome packet for modern clients (legacy clients simply ignore unknown `t: 'welcome'`).
@@ -345,6 +347,24 @@ wss.on('connection', ws => {
       return;
     }
 
+    // Optional ready check toggle ("Ready for movie night")
+    if (type === 'ready') {
+      if (++counts.general > 15) return;
+      peer.ready = !!message.ready;
+      broadcastPeers(room);
+      return;
+    }
+
+    // Optional local file duration report (helps friends spot mismatched cuts!)
+    if (type === 'file-info') {
+      if (++counts.general > 15) return;
+      peer.fileDuration = Number.isFinite(message.duration) && message.duration > 0
+        ? Math.round(message.duration)
+        : 0;
+      broadcastPeers(room);
+      return;
+    }
+
     // Playback synchronization (shared conductor state)
     if (type === 'ctl') {
       if (++counts.ctl > 30) return;
@@ -358,7 +378,8 @@ wss.on('connection', ws => {
         rate: Math.min(4, Math.max(0.25, message.rate)),
         at: Number.isFinite(message.at) && Math.abs(message.at - now) < 5000 ? message.at : now,
         seq: ++room.seq,
-        by: peerId
+        by: peerId,
+        byName: peer.name
       };
 
       return broadcast(room, room.state);

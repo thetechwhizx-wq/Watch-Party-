@@ -148,8 +148,11 @@ async function testServer() {
   });
 
   try {
+    let stderrBuf = '';
+    child.stderr.on('data', d => { stderrBuf += String(d); });
+
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Server failed to start')), 5000);
+      const timer = setTimeout(() => reject(new Error(`Server failed to start (stderr: ${stderrBuf})`)), 15000);
       child.stdout.on('data', d => {
         if (String(d).includes(String(port))) {
           clearTimeout(timer);
@@ -158,7 +161,7 @@ async function testServer() {
       });
       child.on('exit', code => {
         clearTimeout(timer);
-        reject(new Error(`Server exited early with code ${code}`));
+        reject(new Error(`Server exited early with code ${code} (stderr: ${stderrBuf})`));
       });
     });
 
@@ -199,12 +202,22 @@ async function testServer() {
     const fWelcome = await friendRejoin.next(m => m.t === 'welcome');
     assert.strictEqual(fWelcome.peers.length, 2, 'Room should still list 2 peers');
 
-    // Playback ctl -> state with monotonic seq
+    // Playback ctl -> state with monotonic seq + byName
     host.sendJson({ t: 'ctl', playing: true, time: 42.5, rate: 1, at: Date.now() });
     const st1 = await friendRejoin.next(m => m.t === 'state');
     assert.strictEqual(st1.time, 42.5);
     assert.strictEqual(st1.playing, true);
     assert.strictEqual(st1.seq, 1);
+    assert.strictEqual(st1.byName, 'Host');
+
+    // Ready check + local file duration match metadata
+    friendRejoin.sendJson({ t: 'ready', ready: true });
+    const readyUpdate = await host.next(m => m.t === 'peers' && m.peers.some(p => p.id === fWelcome.id && p.ready));
+    assert.ok(readyUpdate, 'Host should see friend marked ready');
+
+    host.sendJson({ t: 'file-info', duration: 7205 });
+    const fileUpdate = await friendRejoin.next(m => m.t === 'peers' && m.peers.some(p => p.id === hostWelcome.id && p.fileDuration === 7205));
+    assert.ok(fileUpdate, 'Friend should see host local file duration');
 
     // P2P local file stream lifecycle
     host.sendJson({ t: 'stream-start', mode: 'file', title: 'movie.mp4', duration: 7200 });

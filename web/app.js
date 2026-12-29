@@ -50,7 +50,79 @@
   let player = null; // HTMLVideoElement or YT wrapper
   let sharedUrl = null;
   let currentObjectUrl = null;
+  let currentSubUrl = null;
+  let myReady = false;
+  let lastHudTimer = null;
+  let lastShownState = null;
   let mode = 'idle'; // 'idle' | 'link' | 'local-sync' | 'stream-host' | 'stream-viewer'
+
+  const REACTION_EMOJIS = ['😂', '❤️', '😭', '🔥', '😮', '👏'];
+
+  function hashColor(name) {
+    let h = 0;
+    const s = String(name || 'Guest');
+    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360;
+    return `hsl(${h} 78% 72%)`;
+  }
+
+  function initials(name) {
+    const clean = String(name || 'G').trim();
+    return clean.slice(0, 2).toUpperCase();
+  }
+
+  function clockTime(ts = Date.now()) {
+    const d = new Date(ts);
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  }
+
+  function spawnFloatingReaction(emoji) {
+    const layer = $('floatLayer');
+    if (!layer) return;
+    const el = document.createElement('span');
+    el.className = 'float-emoji';
+    el.textContent = emoji;
+    el.style.right = `${Math.round(Math.random() * 52)}px`;
+    el.style.fontSize = `${24 + Math.round(Math.random() * 14)}px`;
+    layer.append(el);
+    setTimeout(() => el.remove(), 2300);
+  }
+
+  function showStageHud(text) {
+    const hud = $('stageHud');
+    if (!hud) return;
+    hud.textContent = text;
+    hud.hidden = false;
+    clearTimeout(lastHudTimer);
+    lastHudTimer = setTimeout(() => { hud.hidden = true; }, 2600);
+  }
+
+  function srtToVtt(srtText) {
+    const normalized = String(srtText || '').replace(/\r\n|\r/g, '\n').trim();
+    // Convert SRT timestamps (00:01:02,345) into WebVTT (00:01:02.345)
+    const body = normalized.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
+    return `WEBVTT\n\n${body}\n`;
+  }
+
+  function attachSubtitleTrack(videoEl, vttUrl, label = 'Subtitles') {
+    if (!videoEl || !vttUrl) return;
+    videoEl.querySelectorAll('track[data-wp-sub]').forEach(t => t.remove());
+    const track = document.createElement('track');
+    track.kind = 'subtitles';
+    track.label = label;
+    track.srclang = 'en';
+    track.default = true;
+    track.dataset.wpSub = '1';
+    track.src = vttUrl;
+    videoEl.append(track);
+    if (videoEl.textTracks?.[0]) videoEl.textTracks[0].mode = 'showing';
+  }
+
+  function revokeSubUrl() {
+    if (currentSubUrl) {
+      URL.revokeObjectURL(currentSubUrl);
+      currentSubUrl = null;
+    }
+  }
 
   // WebRTC streaming state
   let activeStream = null; // room stream metadata from server
@@ -82,26 +154,49 @@
     toastTimer = setTimeout(() => { el.hidden = true; }, 2800);
   }
 
-  function addLog(text, sender = null, isSystem = false) {
+  function addLog(text, sender = null, isSystem = false, isMine = false, ts = Date.now()) {
     if (isSystem) {
       const now = Date.now();
       if (text === lastSysText && now - lastSysAt < 3000) return;
       lastSysText = text;
       lastSysAt = now;
+    } else if (REACTION_EMOJIS.includes(text.trim())) {
+      spawnFloatingReaction(text.trim());
     }
+
+    const log = $('log');
+    const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 64;
+
     const el = document.createElement('div');
-    el.className = isSystem ? 'msg sys' : 'msg';
     if (isSystem) {
+      el.className = 'msg sys';
       el.textContent = text;
     } else {
+      el.className = isMine ? 'msg mine' : 'msg';
+      const head = document.createElement('div');
+      head.className = 'msg-head';
       const s = document.createElement('span');
       s.className = 'sender';
+      s.style.color = hashColor(sender);
       s.textContent = sender || 'Guest';
-      el.append(s, document.createTextNode(text));
+      const t = document.createElement('span');
+      t.className = 'time';
+      t.textContent = clockTime(ts);
+      head.append(s, t);
+
+      const body = document.createElement('div');
+      body.textContent = text;
+      el.append(head, body);
     }
-    const log = $('log');
+
     log.append(el);
-    log.scrollTop = log.scrollHeight;
+    if (nearBottom || isMine) {
+      log.scrollTop = log.scrollHeight;
+      $('unreadBadge').hidden = true;
+    } else if (!isSystem) {
+      $('unreadBadge').hidden = false;
+      $('unreadBadge').textContent = 'New message ↓';
+    }
   }
 
   function send(msg) {
@@ -134,9 +229,31 @@
     mode = 'idle';
     const d = document.createElement('div');
     d.className = 'empty-stage';
-    d.innerHTML = '<h2>Ready when you are</h2><p>Stream a local movie (your friend doesn\'t need to download it), share a browser tab like Cinejoy, or paste a video link below.</p>';
+    d.innerHTML = '<div class="empty-icon">🍿</div><h2>Ready for movie night</h2><p>Pick a local movie (lossless sync or P2P stream), load a YouTube / HLS link, or share a tab from desktop.</p>';
     $('screen').replaceChildren(d);
     setSyncPill('', 'ok', false);
+  }
+
+  function updateFileMatchBanner() {
+    const banner = $('matchBanner');
+    if (!banner) return;
+    const withFiles = peers.filter(p => p.fileDuration > 0);
+    if (withFiles.length < 2) {
+      banner.hidden = true;
+      return;
+    }
+    const durations = withFiles.map(p => p.fileDuration);
+    const min = Math.min(...durations);
+    const max = Math.max(...durations);
+    const diff = max - min;
+    banner.hidden = false;
+    if (diff <= 3) {
+      banner.className = 'hint ok';
+      banner.textContent = `✓ Local movie durations match (${fmtTime(min)}) — perfect lossless sync!`;
+    } else {
+      banner.className = 'hint warn';
+      banner.textContent = `⚠ Duration mismatch: ${withFiles.map(p => `${p.name} ${fmtTime(p.fileDuration)}`).join(' vs ')} (diff ${diff}s). Check you have the same cut.`;
+    }
   }
 
   function renderPeers() {
@@ -147,17 +264,39 @@
       const chip = document.createElement('span');
       chip.className = 'peer-chip';
       if (p.id === myId) chip.classList.add('me');
+      if (p.ready) chip.classList.add('ready');
       if (p.streaming) chip.classList.add('host');
-      const label = p.id === myId ? `${p.name} (you)` : p.name;
-      chip.textContent = p.streaming ? `🔴 ${label}` : label;
-      if (p.kind && p.kind !== 'web') {
-        const k = document.createElement('span');
-        k.className = 'peer-kind';
-        k.textContent = p.kind === 'extension' ? 'ext' : 'app';
-        chip.append(k);
+
+      const av = document.createElement('span');
+      av.className = 'avatar';
+      av.style.background = hashColor(p.name);
+      av.textContent = initials(p.name);
+
+      const label = document.createElement('span');
+      label.textContent = p.id === myId ? `${p.name}` : p.name;
+
+      chip.append(av, label);
+
+      if (p.streaming) {
+        const tag = document.createElement('span');
+        tag.className = 'peer-tag';
+        tag.style.color = '#fb7185';
+        tag.textContent = 'LIVE';
+        chip.append(tag);
+      } else if (p.ready) {
+        const tag = document.createElement('span');
+        tag.className = 'peer-tag ok';
+        tag.textContent = '✓';
+        chip.append(tag);
+      } else if (p.kind && p.kind !== 'web') {
+        const tag = document.createElement('span');
+        tag.className = 'peer-tag';
+        tag.textContent = p.kind === 'extension' ? 'ext' : 'app';
+        chip.append(tag);
       }
       wrap.append(chip);
     }
+    updateFileMatchBanner();
   }
 
   function updateExtInfo() {
@@ -362,6 +501,7 @@
     }
 
     sync.attach(v);
+    if (currentSubUrl) attachSubtitleTrack(v, currentSubUrl);
     setStageBadge(isLocal ? 'Local sync (lossless)' : (isHls ? 'Synced HLS stream' : 'Synced video link'));
   }
 
@@ -680,6 +820,7 @@
 
     currentObjectUrl = URL.createObjectURL(file);
     v.src = currentObjectUrl;
+    if (currentSubUrl) attachSubtitleTrack(v, currentSubUrl);
     $('screen').append(v);
     player = v;
     outboundVideoEl = v;
@@ -688,7 +829,8 @@
     updateHostButtons();
     setStageBadge(`Streaming: ${file.name}`);
     setSyncPill('Hosting P2P', 'live', true);
-    $('fileInfo').textContent = file.name;
+    $('fileInfo').hidden = false;
+    $('fileInfo').textContent = `Loaded: ${file.name}`;
 
     // Wait for metadata so tracks & duration are ready before capture.
     await new Promise((resolve, reject) => {
@@ -1025,7 +1167,7 @@
           break;
 
         case 'chat':
-          addLog(m.text, m.name, !!m.system || m.name === '•');
+          addLog(m.text, m.name, !!m.system || m.name === '•', m.from && m.from === myId, m.at);
           break;
 
         case 'video':
@@ -1083,7 +1225,17 @@
           break;
 
         case 'pong':
+          sync?.receive(m);
+          break;
+
         case 'state':
+          if (m.by && m.by !== myId && m.byName) {
+            const jumped = lastShownState && Math.abs((m.time || 0) - (lastShownState.time || 0)) > 2.2;
+            if (!m.playing) showStageHud(`⏸ ${m.byName} paused at ${fmtTime(m.time)}`);
+            else if (jumped) showStageHud(`⏩ ${m.byName} skipped to ${fmtTime(m.time)}`);
+            else showStageHud(`▶ ${m.byName} played at ${fmtTime(m.time)}`);
+          }
+          lastShownState = m;
           sync?.receive(m);
           break;
       }
@@ -1103,15 +1255,23 @@
     safeStorageSet(localStorage, 'wp_name', myName);
 
     roomCode = $('code').value.trim() || Math.random().toString(36).slice(2, 8);
+    safeStorageSet(localStorage, 'wp_last_room', roomCode);
     history.replaceState(null, '', `?room=${encodeURIComponent(roomCode)}`);
 
     intentionallyLeft = false;
     reconnectAttempts = 0;
+    myReady = false;
+    $('readyBtn').classList.remove('active');
+    $('readyBtn').textContent = 'Ready?';
     $('roomCode').textContent = roomCode;
     $('lobby').hidden = true;
     $('room').hidden = false;
     $('log').replaceChildren();
+    $('unreadBadge').hidden = true;
+    $('matchBanner').hidden = true;
+    $('fileInfo').hidden = true;
     lastSysText = '';
+    lastShownState = null;
     updateExtInfo();
     awake();
 
@@ -1142,6 +1302,7 @@
     stopStreaming(true);
     closeViewerPC();
     clearStage();
+    revokeSubUrl();
     sync?.stop();
     sync = null;
     if (ws) {
@@ -1164,15 +1325,72 @@
   $('name').value = safeStorageGet(localStorage, 'wp_name');
   $('code').value = new URLSearchParams(location.search).get('room') || '';
 
+  const lastRoom = safeStorageGet(localStorage, 'wp_last_room');
+  if (lastRoom && !$('code').value) {
+    $('rejoinBtn').hidden = false;
+    $('rejoinLabel').textContent = `Rejoin recent room: ${lastRoom}`;
+    $('rejoinBtn').onclick = () => {
+      $('code').value = lastRoom;
+      joinRoom();
+    };
+  }
+
   $('join').onclick = joinRoom;
   $('code').onkeydown = e => { if (e.key === 'Enter') joinRoom(); };
   $('name').onkeydown = e => { if (e.key === 'Enter') $('code').focus(); };
   $('leave').onclick = leaveRoom;
 
+  $('roomBadge').onclick = () => copyText(location.href, 'Invite link copied!');
   $('invite').onclick = () => copyText(location.href, 'Invite link copied!');
   $('copyServer').onclick = () => copyText(location.origin, 'Server URL copied!');
   $('copyRoom').onclick = () => copyText(roomCode, 'Room code copied!');
   $('copyInviteExt').onclick = () => copyText(`${location.origin}/?room=${encodeURIComponent(roomCode)}`, 'Invite link copied!');
+
+  $('readyBtn').onclick = () => {
+    myReady = !myReady;
+    $('readyBtn').classList.toggle('active', myReady);
+    $('readyBtn').textContent = myReady ? 'Ready ✓' : 'Ready?';
+    send({ t: 'ready', ready: myReady });
+    if (myReady) toast('Marked ready for movie night!');
+  };
+
+  $('theaterBtn').onclick = () => {
+    const on = $('room').classList.toggle('theater');
+    $('theaterBtn').classList.toggle('active', on);
+    $('theaterBtn').textContent = on ? 'Exit theater' : 'Theater';
+  };
+
+  $('unreadBadge').onclick = () => {
+    $('log').scrollTop = $('log').scrollHeight;
+    $('unreadBadge').hidden = true;
+  };
+  $('log').addEventListener('scroll', () => {
+    const log = $('log');
+    if (log.scrollHeight - log.scrollTop - log.clientHeight < 48) {
+      $('unreadBadge').hidden = true;
+    }
+  });
+
+  // Subtitle loader (.srt -> WebVTT or native .vtt)
+  $('subFile').onchange = async e => {
+    const f = e.target.files?.[0];
+    e.target.value = '';
+    if (!f) return;
+    try {
+      const raw = await f.text();
+      const vtt = /\.srt$/i.test(f.name) ? srtToVtt(raw) : raw;
+      revokeSubUrl();
+      currentSubUrl = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
+      if (player instanceof HTMLVideoElement) {
+        attachSubtitleTrack(player, currentSubUrl, f.name);
+        toast(`Subtitles loaded: ${f.name}`);
+      } else {
+        toast('Subtitles saved — they will attach when you load a local movie!');
+      }
+    } catch {
+      toast('Could not read subtitle file.');
+    }
+  };
 
   // Live bitrate update when host switches quality during an active stream
   $('streamQuality').onchange = () => {
@@ -1203,9 +1421,12 @@
     } else {
       if (sharedUrl) send({ t: 'video-clear' });
       sharedUrl = null;
-      $('fileInfo').textContent = `${f.name} (local lossless copy)`;
+      $('fileInfo').hidden = false;
+      $('fileInfo').textContent = `Loaded (lossless): ${f.name}`;
       playDirectOrHls(null, false, v => {
-        send({ t: 'chat', text: `loaded local copy: ${f.name} (${fmtTime(v.duration)})` });
+        const dur = Number.isFinite(v.duration) ? v.duration : 0;
+        send({ t: 'file-info', duration: dur });
+        send({ t: 'chat', text: `loaded local copy: ${f.name} (${fmtTime(dur)})` });
       }, true, f);
     }
   };
@@ -1291,12 +1512,39 @@
   $('say').onclick = sendChat;
   $('msg').onkeydown = e => { if (e.key === 'Enter') sendChat(); };
 
-  for (const r of ['😂', '❤️', '😭', '🔥', '😮', '👏']) {
+  for (const r of REACTION_EMOJIS) {
     const b = document.createElement('button');
     b.textContent = r;
     b.onclick = () => send({ t: 'chat', text: r });
     $('reacts').append(b);
   }
+
+  // Desktop keyboard shortcuts (ignored while typing inside an input/select)
+  document.addEventListener('keydown', e => {
+    if ($('room').hidden) return;
+    const tag = document.activeElement?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || document.activeElement?.isContentEditable) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+    if (e.code === 'Space') {
+      e.preventDefault();
+      if (mode === 'stream-viewer' && activeStream?.canSeek) send({ t: 'host-ctl', action: 'toggle' });
+      else if (player) { player.paused ? player.play?.() : player.pause?.(); }
+    } else if (e.key === 'ArrowLeft') {
+      if (mode === 'stream-viewer' && activeStream?.canSeek) send({ t: 'host-ctl', action: 'seekBy', value: -10 });
+      else if (player && Number.isFinite(player.currentTime)) player.currentTime = Math.max(0, player.currentTime - 10);
+    } else if (e.key === 'ArrowRight') {
+      if (mode === 'stream-viewer' && activeStream?.canSeek) send({ t: 'host-ctl', action: 'seekBy', value: 10 });
+      else if (player && Number.isFinite(player.currentTime)) player.currentTime = Math.min(player.duration || Infinity, player.currentTime + 10);
+    } else if (e.key.toLowerCase() === 'm') {
+      if (mode === 'stream-viewer') $('rMute').click();
+      else if (player instanceof HTMLVideoElement) { player.muted = !player.muted; toast(player.muted ? 'Muted' : 'Unmuted'); }
+    } else if (e.key.toLowerCase() === 'f') {
+      const el = $('screenWrap');
+      if (document.fullscreenElement) document.exitFullscreen?.();
+      else el.requestFullscreen?.();
+    }
+  });
 
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && !$('room').hidden) {
