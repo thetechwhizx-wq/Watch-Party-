@@ -1,0 +1,5 @@
+{ "manifest_version": 3, "name": "Watch Party Sync", "version": "0.1.0",
+  "minimum_chrome_version": "116",
+  "permissions": ["activeTab", "scripting", "storage"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html" } }
