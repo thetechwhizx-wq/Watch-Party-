@@ -1,0 +1,238 @@
+const assert = require('assert');
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const { spawn } = require('child_process');
+const WebSocket = require('ws');
+
+const ROOT = path.resolve(__dirname, '..');
+
+function httpGet(port, reqPath) {
+  return new Promise((resolve, reject) => {
+    const req = http.get({ host: '127.0.0.1', port, path: reqPath }, res => {
+      let body = '';
+      res.on('data', chunk => { body += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
+    });
+    req.on('error', reject);
+  });
+}
+
+function connectWs(port) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    const queue = [];
+    const waiters = [];
+
+    ws.on('message', raw => {
+      const msg = JSON.parse(raw);
+      const idx = waiters.findIndex(w => w.pred(msg));
+      if (idx >= 0) {
+        const w = waiters.splice(idx, 1)[0];
+        clearTimeout(w.timer);
+        w.resolve(msg);
+      } else {
+        queue.push(msg);
+      }
+    });
+
+    ws.next = (pred, timeoutMs = 4000) => {
+      const idx = queue.findIndex(pred);
+      if (idx >= 0) return Promise.resolve(queue.splice(idx, 1)[0]);
+      return new Promise((res, rej) => {
+        const timer = setTimeout(() => {
+          rej(new Error(`Timed out waiting for WS message; queued=${JSON.stringify(queue)}`));
+        }, timeoutMs);
+        waiters.push({ pred, resolve: res, timer });
+      });
+    };
+
+    ws.sendJson = obj => ws.send(JSON.stringify(obj));
+    ws.on('open', () => resolve(ws));
+    ws.on('error', reject);
+  });
+}
+
+async function testSyncEngine() {
+  const code = fs.readFileSync(path.join(ROOT, 'extension/sync.js'), 'utf8');
+  const ctx = {
+    console,
+    Date,
+    Math,
+    Number,
+    AbortController,
+    setInterval,
+    clearInterval,
+    setTimeout,
+    clearTimeout,
+    document: { hidden: false }
+  };
+  vm.createContext(ctx);
+  vm.runInContext(code, ctx, { filename: 'extension/sync.js' });
+
+  const sent = [];
+  const sync = ctx.makeSync(m => sent.push(m), () => {});
+
+  // Minimal EventTarget-like fake <video>
+  const listeners = new Map();
+  const video = {
+    paused: true,
+    currentTime: 0,
+    playbackRate: 1,
+    duration: 300,
+    readyState: 4,
+    seeking: false,
+    addEventListener(type, fn, opts) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+      opts?.signal?.addEventListener('abort', () => listeners.get(type)?.delete(fn));
+    },
+    emit(type) {
+      for (const fn of listeners.get(type) || []) fn({ type });
+    },
+    play() {
+      this.paused = false;
+      this.emit('play');
+      return Promise.resolve();
+    },
+    pause() {
+      this.paused = true;
+      this.emit('pause');
+    }
+  };
+
+  sync.attach(video);
+
+  // 1) Programmatic back-to-back seeks must NOT echo back as ctl.
+  const now = Date.now();
+  sync.receive({ t: 'state', playing: false, time: 50, rate: 1, at: now, seq: 5 });
+  video.emit('seeked');
+  sync.receive({ t: 'state', playing: false, time: 90, rate: 1, at: now, seq: 6 });
+  video.emit('seeked');
+  assert.strictEqual(video.currentTime, 90, 'Expected currentTime to apply seq 6');
+  assert.strictEqual(sent.filter(m => m.t === 'ctl').length, 0, 'Programmatic seeks should not echo');
+
+  // 2) Stale seq must be ignored.
+  sync.receive({ t: 'state', playing: true, time: 10, rate: 1, at: now, seq: 3 });
+  assert.strictEqual(video.currentTime, 90, 'Stale seq=3 must be ignored after seq=6');
+  assert.strictEqual(video.paused, true, 'Stale playing=true must be ignored');
+
+  // 3) User pause/play/seek must emit ctl.
+  video.currentTime = 120;
+  video.emit('seeked');
+  const ctlMsgs = sent.filter(m => m.t === 'ctl');
+  assert.strictEqual(ctlMsgs.length, 1, 'Real user seek should emit ctl');
+  assert.strictEqual(ctlMsgs[0].time, 120, 'Emitted ctl time should match user seek');
+
+  // 4) Clock offset updates via pong.
+  sync.receive({ t: 'pong', c: now - 40, s: now + 500 });
+  assert.ok(Math.abs(sync.getStatus().offsetMs - 500) < 100, 'Expected clock offset near +500ms');
+
+  sync.stop();
+  console.log('PASS: sync.js unit checks');
+}
+
+async function testServer() {
+  const port = 3456;
+  const child = spawn(process.execPath, [path.join(ROOT, 'server/index.js')], {
+    env: { ...process.env, PORT: String(port) },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Server failed to start')), 5000);
+      child.stdout.on('data', d => {
+        if (String(d).includes(String(port))) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      child.on('exit', code => {
+        clearTimeout(timer);
+        reject(new Error(`Server exited early with code ${code}`));
+      });
+    });
+
+    // HTTP & static routes
+    const health = await httpGet(port, '/health');
+    assert.strictEqual(health.status, 200);
+    assert.strictEqual(JSON.parse(health.body).status, 'ok');
+
+    for (const p of ['/', '/styles.css', '/app.js', '/sync.js']) {
+      const r = await httpGet(port, p);
+      assert.strictEqual(r.status, 200, `Expected 200 for ${p}`);
+    }
+
+    const traversal = await httpGet(port, '/../../package.json');
+    assert.strictEqual(traversal.status, 404, 'Path traversal must be rejected');
+
+    // WebSocket room + signaling + two-way host-ctl
+    const host = await connectWs(port);
+    const friend = await connectWs(port);
+
+    host.sendJson({ t: 'join', room: 'smoke-room', name: 'Host', kind: 'web' });
+    const hostWelcome = await host.next(m => m.t === 'welcome');
+    assert.ok(hostWelcome.id, 'Host should receive peerId');
+
+    friend.sendJson({ t: 'join', room: 'smoke-room', name: 'Friend', kind: 'web' });
+    const friendWelcome = await friend.next(m => m.t === 'welcome');
+    assert.strictEqual(friendWelcome.peers.length, 2, 'Room should list 2 peers');
+
+    // Playback ctl -> state with monotonic seq
+    host.sendJson({ t: 'ctl', playing: true, time: 42.5, rate: 1, at: Date.now() });
+    const st1 = await friend.next(m => m.t === 'state');
+    assert.strictEqual(st1.time, 42.5);
+    assert.strictEqual(st1.playing, true);
+    assert.strictEqual(st1.seq, 1);
+
+    // P2P local file stream lifecycle
+    host.sendJson({ t: 'stream-start', mode: 'file', title: 'movie.mp4', duration: 7200 });
+    const started = await friend.next(m => m.t === 'stream-start');
+    assert.strictEqual(started.stream.title, 'movie.mp4');
+    assert.strictEqual(started.stream.canSeek, true);
+
+    // Viewer requests stream -> host receives stream-request
+    friend.sendJson({ t: 'stream-request' });
+    const reqMsg = await host.next(m => m.t === 'stream-request');
+    assert.strictEqual(reqMsg.from, friendWelcome.id);
+
+    // Targeted WebRTC signaling relay (offer / answer / ice)
+    const fakeOffer = { type: 'offer', sdp: 'v=0\r\n' + 'x'.repeat(12000) }; // > 8KB to verify raised maxPayload
+    host.sendJson({ t: 'signal', to: friendWelcome.id, data: fakeOffer });
+    const gotOffer = await friend.next(m => m.t === 'signal');
+    assert.strictEqual(gotOffer.from, hostWelcome.id);
+    assert.strictEqual(gotOffer.data.sdp.length, fakeOffer.sdp.length);
+
+    // Two-way control: viewer pauses & seeks host
+    friend.sendJson({ t: 'host-ctl', action: 'seek', value: 1234 });
+    const gotHostCtl = await host.next(m => m.t === 'host-ctl');
+    assert.strictEqual(gotHostCtl.action, 'seek');
+    assert.strictEqual(gotHostCtl.value, 1234);
+
+    // Host disconnects -> viewer gets stream-stop
+    host.close();
+    const stopped = await friend.next(m => m.t === 'stream-stop');
+    assert.strictEqual(stopped.hostId, hostWelcome.id);
+
+    // Ping/pong compatibility check
+    const pingAt = Date.now();
+    friend.sendJson({ t: 'ping', c: pingAt });
+    const pong = await friend.next(m => m.t === 'pong');
+    assert.strictEqual(pong.c, pingAt);
+
+    friend.close();
+    console.log('PASS: server HTTP + WS + WebRTC signaling + host-ctl checks');
+  } finally {
+    child.kill();
+  }
+}
+
+(async () => {
+  await testSyncEngine();
+  await testServer();
+})().catch(err => {
+  console.error('TEST FAILED:', err);
+  process.exit(1);
+});

@@ -1,7 +1,123 @@
-<!doctype html><meta charset="utf-8">
-<style>body{width:280px;font:14px system-ui;margin:12px}input,button{width:100%;box-sizing:border-box;margin:3px 0;padding:8px;text-align:left}</style>
-<input id="server" placeholder="Server, e.g. http://localhost:3000">
-<input id="room" placeholder="Room code">
-<input id="name" placeholder="Your name">
-<p id="status">Looking for videos…</p><div id="list"></div>
-<script src="popup.js"></script>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      width: 310px;
+      margin: 0;
+      padding: 14px;
+      font: 13px/1.4 system-ui, -apple-system, sans-serif;
+      background: #0f0c1d;
+      color: #f3efff;
+    }
+    h1 {
+      margin: 0 0 10px;
+      font-size: 15px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 999px;
+      background: #ffc857;
+      box-shadow: 0 0 10px rgba(255,200,87,0.7);
+    }
+    label {
+      display: block;
+      font-size: 11px;
+      color: #a69ec9;
+      margin: 8px 0 3px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    input, button {
+      width: 100%;
+      font: inherit;
+      border-radius: 9px;
+      padding: 8px 10px;
+      border: 1px solid #332c58;
+      background: #1a1530;
+      color: #f3efff;
+    }
+    input:focus {
+      outline: none;
+      border-color: #ffc857;
+    }
+    button {
+      cursor: pointer;
+      text-align: left;
+      margin-top: 6px;
+      background: #241e42;
+      transition: background 0.15s;
+    }
+    button:hover { background: #302857; }
+    button.primary {
+      background: #ffc857;
+      color: #17132b;
+      border: 0;
+      font-weight: 700;
+      text-align: center;
+    }
+    button.primary:hover { background: #ffd377; }
+    button.danger {
+      background: rgba(248,113,113,0.16);
+      border-color: rgba(248,113,113,0.4);
+      color: #fecaca;
+      text-align: center;
+    }
+    .row {
+      display: flex;
+      gap: 6px;
+    }
+    .row > div { flex: 1; }
+    #status {
+      margin: 10px 0 4px;
+      font-size: 12px;
+      color: #a69ec9;
+    }
+    .vid-sub {
+      display: block;
+      font-size: 11px;
+      color: #a69ec9;
+      font-weight: 400;
+    }
+    hr {
+      border: 0;
+      border-top: 1px solid #2b244b;
+      margin: 10px 0 4px;
+    }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <h1><span class="dot"></span>Watch Party Sync</h1>
+
+  <label for="invite">Quick paste invite link (optional)</label>
+  <input id="invite" placeholder="https://...?room=abc123">
+
+  <label for="server">Server URL</label>
+  <input id="server" placeholder="https://your-server.onrender.com">
+
+  <div class="row">
+    <div>
+      <label for="room">Room code</label>
+      <input id="room" placeholder="abc123">
+    </div>
+    <div>
+      <label for="name">Your name</label>
+      <input id="name" placeholder="Guest">
+    </div>
+  </div>
+
+  <hr>
+  <p id="status">Scanning frames for videos…</p>
+  <div id="list"></div>
+  <button id="disconnect" class="danger" hidden>Disconnect this tab</button>
+
+  <script src="popup.js"></script>
+</body>
+</html>

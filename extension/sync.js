@@ -1,57 +1,343 @@
-// Shared by the web player and the extension.
-function makeSync(send, onBlocked) {
-  let v, state, offset = 0, best = Infinity, selfSeek = false, blocked = false, abort;
-  const now = () => Date.now() + offset; // server's clock, not ours
-  const expected = () => state.time + (state.playing ? Math.max(0, now() - state.at) / 1000 * state.rate : 0);
-  const seek = t => { selfSeek = true; v.currentTime = t; };
-  const ended = () => Number.isFinite(v.duration) && expected() >= v.duration - 0.2;
+// Shared playback sync engine used by web, extension, and Android WebView.
+// Classic global script (no ES module syntax) so all three clients share it directly.
+function makeSync(send, onBlocked, options = {}) {
+  let v = null;
+  let state = null;
+  let offset = 0;
+  let lastRtt = null;
+  let blocked = false;
+  let abort = null;
+  let stopped = false;
+
+  // Rolling window of recent ping samples so clock offset adapts over long sessions.
+  const clockSamples = [];
+  const MAX_CLOCK_SAMPLES = 7;
+
+  // Suppress echoed events caused by our own programmatic changes.
+  let suppressSeekUntil = 0;
+  let suppressSeekTarget = null;
+  let suppressRateUntil = 0;
+  let suppressPlayUntil = 0;
+  let suppressPauseUntil = 0;
+  let driftRateActive = false;
+
+  const DRIFT_HARD_PLAYING = Number.isFinite(options.hardDrift) ? options.hardDrift : 0.65;
+  const DRIFT_HARD_PAUSED = Number.isFinite(options.pausedDrift) ? options.pausedDrift : 0.15;
+  const DRIFT_SOFT = 0.15;
+  const ECHO_TOLERANCE = 0.75;
+  const RATE_EPS = 0.08;
+
+  const now = () => Date.now() + offset;
+
+  const expected = (s = state) => {
+    if (!s) return 0;
+    const elapsed = s.playing ? Math.max(0, now() - s.at) / 1000 * (s.rate || 1) : 0;
+    return Math.max(0, s.time + elapsed);
+  };
+
+  const getDuration = () => (v && Number.isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity);
+  const ended = (s = state) => {
+    const dur = getDuration();
+    return Number.isFinite(dur) && expected(s) >= dur - 0.25;
+  };
+
+  const notifyStatus = () => {
+    if (typeof options.onStatus !== 'function') return;
+    const driftMs = v && state ? Math.round((expected() - (v.currentTime || 0)) * 1000) : 0;
+    options.onStatus({
+      offsetMs: Math.round(offset),
+      rttMs: lastRtt == null ? null : Math.round(lastRtt),
+      driftMs,
+      playing: state ? !!state.playing : false,
+      blocked,
+      hasState: !!state,
+      seq: state?.seq || 0
+    });
+  };
+
+  function safeSetRate(targetRate) {
+    if (!v || !Number.isFinite(targetRate)) return;
+    const clamped = Math.min(4, Math.max(0.25, targetRate));
+    if (Math.abs((v.playbackRate || 1) - clamped) < 0.01) return;
+    suppressRateUntil = Date.now() + 350;
+    try {
+      v.playbackRate = clamped;
+    } catch {
+      // Some custom players restrict arbitrary rates.
+    }
+  }
+
+  function seek(t) {
+    if (!v || !Number.isFinite(t)) return;
+    const target = Math.max(0, Math.min(t, getDuration()));
+    suppressSeekUntil = Date.now() + 1200;
+    suppressSeekTarget = target;
+    try {
+      v.currentTime = target;
+    } catch {
+      suppressSeekUntil = 0;
+      suppressSeekTarget = null;
+    }
+  }
 
   function play() {
-    v.play().catch(e => { if (e.name === 'NotAllowedError') { blocked = true; onBlocked(); } });
+    if (!v) return;
+    suppressPlayUntil = Date.now() + 900;
+    const res = v.play?.();
+    if (res && typeof res.then === 'function') {
+      res
+        .then(() => {
+          blocked = false;
+          notifyStatus();
+        })
+        .catch(err => {
+          if (err?.name === 'NotAllowedError') {
+            blocked = true;
+            onBlocked?.();
+            notifyStatus();
+          }
+        });
+    }
   }
+
+  function pause() {
+    if (!v) return;
+    suppressPauseUntil = Date.now() + 900;
+    try {
+      v.pause?.();
+    } catch {
+      // Ignore transient player errors.
+    }
+  }
+
   function apply() {
-    if (!v || !state || v.readyState < 1) return;
-    v.playbackRate = state.rate;
-    const t = Math.min(expected(), v.duration || Infinity);
-    if (Math.abs(v.currentTime - t) > (state.playing ? 0.5 : 0.15)) seek(t);
-    if (state.playing && v.paused && !ended()) play();
-    else if (!state.playing && !v.paused) v.pause();
+    if (stopped || !v || !state || v.readyState < 1) return;
+
+    const targetRate = state.rate || 1;
+    driftRateActive = false;
+    safeSetRate(targetRate);
+
+    const t = Math.min(expected(), getDuration());
+    const threshold = state.playing ? DRIFT_HARD_PLAYING : DRIFT_HARD_PAUSED;
+    if (Math.abs((v.currentTime || 0) - t) > threshold) {
+      seek(t);
+    }
+
+    if (state.playing && v.paused && !ended()) {
+      play();
+    } else if (!state.playing && !v.paused) {
+      pause();
+    }
+
+    notifyStatus();
   }
+
+  function isSameAsRoom(playing, currentTime, rate) {
+    if (!state) return false;
+    const targetTime = expected();
+    const targetRate = state.rate || 1;
+    return (
+      state.playing === playing &&
+      Math.abs(currentTime - targetTime) < ECHO_TOLERANCE &&
+      Math.abs(rate / targetRate - 1) < RATE_EPS
+    );
+  }
+
   function local(e) {
-    if (e.type === 'seeked' && selfSeek) { selfSeek = false; return; }
-    if (v.readyState < 1 || (e.type === 'pause' && document.hidden)) return;
-    if (blocked && e.type === 'play') { blocked = false; return apply(); }
+    if (stopped || !v || v.readyState < 1) return;
+
+    const ts = Date.now();
+    if (e.type === 'seeked' && ts < suppressSeekUntil) {
+      if (suppressSeekTarget == null || Math.abs((v.currentTime || 0) - suppressSeekTarget) < 1.2) {
+        return;
+      }
+    }
+    if (e.type === 'ratechange' && (ts < suppressRateUntil || driftRateActive)) {
+      return;
+    }
+    if (e.type === 'play' && ts < suppressPlayUntil && state?.playing) {
+      return;
+    }
+    if (e.type === 'pause' && ts < suppressPauseUntil && !state?.playing) {
+      return;
+    }
+
+    // Ignore background tab auto-pauses (mobile lock / browser power save).
+    if (e.type === 'pause' && document.hidden) return;
+
+    // If playback had been blocked by autoplay rules, user clicking play joins the room.
+    if (blocked && e.type === 'play') {
+      blocked = false;
+      apply();
+      return;
+    }
+
     const playing = !v.paused;
-    // If we already match the room, this event was caused by us: don't echo it.
-    if (state && state.playing === playing && Math.abs(v.currentTime - expected()) < 0.7 &&
-        Math.abs(v.playbackRate / state.rate - 1) < 0.1) return;
-    state = { playing, time: v.currentTime, rate: v.playbackRate, at: now(), seq: state?.seq || 0 };
-    send({ t: 'ctl', ...state });
+    const curTime = Math.max(0, Number.isFinite(v.currentTime) ? v.currentTime : 0);
+    // Use room rate if drift correction was temporarily active.
+    const rate = driftRateActive && state ? state.rate : (Number.isFinite(v.playbackRate) ? v.playbackRate : 1);
+
+    // Prevent play/pause/seek echoes when the video already matches the room conductor.
+    if (isSameAsRoom(playing, curTime, rate)) return;
+
+    const next = {
+      playing,
+      time: curTime,
+      rate: Math.min(4, Math.max(0.25, rate)),
+      at: now(),
+      seq: state?.seq || 0
+    };
+    state = next;
+    driftRateActive = false;
+    send({ t: 'ctl', ...next });
+    notifyStatus();
   }
-  const timer = setInterval(() => { // drift correction
-    if (!v || !state?.playing || blocked || v.seeking || v.readyState < 3 || ended()) return;
-    if (v.paused) return document.hidden ? undefined : play();
-    const d = expected() - v.currentTime;
-    if (Math.abs(d) > 0.5) seek(expected());
-    else v.playbackRate = state.rate * (Math.abs(d) > 0.15 ? (d > 0 ? 1.05 : 0.95) : 1);
+
+  const timer = setInterval(() => {
+    if (stopped || !v || !state || !state.playing || blocked) return;
+    if (v.seeking || v.readyState < 3 || ended()) return;
+
+    if (v.paused) {
+      if (!document.hidden) play();
+      return;
+    }
+
+    const d = expected() - (v.currentTime || 0);
+    if (Math.abs(d) > DRIFT_HARD_PLAYING) {
+      driftRateActive = false;
+      seek(expected());
+    } else if (Math.abs(d) > DRIFT_SOFT) {
+      driftRateActive = true;
+      safeSetRate((state.rate || 1) * (d > 0 ? 1.05 : 0.95));
+    } else if (driftRateActive) {
+      driftRateActive = false;
+      safeSetRate(state.rate || 1);
+    }
+    notifyStatus();
   }, 1000);
 
   return {
     attach(video) {
-      abort?.abort(); abort = new AbortController(); v = video;
-      for (const type of ['play', 'pause', 'seeked', 'ratechange'])
+      abort?.abort();
+      abort = new AbortController();
+      v = video;
+      blocked = false;
+      driftRateActive = false;
+      suppressSeekUntil = 0;
+      suppressSeekTarget = null;
+      for (const type of ['play', 'pause', 'seeked', 'ratechange']) {
         v.addEventListener(type, local, { signal: abort.signal });
+      }
       v.addEventListener('loadedmetadata', apply, { signal: abort.signal });
+      v.addEventListener('canplay', () => {
+        if (state?.playing && v.paused && !blocked && !document.hidden && !ended()) {
+          apply();
+        }
+      }, { signal: abort.signal });
       apply();
     },
-    receive(m) {
-      if (m.t === 'pong') {
-        const rtt = Date.now() - m.c;
-        if (rtt < best) { best = rtt; offset = m.s + rtt / 2 - Date.now(); apply(); }
-      } else if (m.t === 'state') { state = m; apply(); }
+
+    detach() {
+      abort?.abort();
+      abort = null;
+      v = null;
+      driftRateActive = false;
     },
-    ping() { send({ t: 'ping', c: Date.now() }); },
-    resync() { selfSeek = false; apply(); },
-    stop() { clearInterval(timer); abort?.abort(); }
+
+    receive(m) {
+      if (stopped || !m || typeof m !== 'object') return;
+      if (m.t === 'pong') {
+        const recv = Date.now();
+        const rtt = recv - m.c;
+        if (!Number.isFinite(rtt) || rtt < 0 || rtt > 30000) return;
+        lastRtt = rtt;
+        const sampleOffset = m.s + rtt / 2 - recv;
+        clockSamples.push({ rtt, offset: sampleOffset, at: recv });
+        if (clockSamples.length > MAX_CLOCK_SAMPLES) clockSamples.shift();
+        // Pick the lowest-RTT sample in the recent window (most accurate NTP estimate).
+        const bestSample = clockSamples.reduce((a, b) => (a.rtt <= b.rtt ? a : b));
+        offset = bestSample.offset;
+        notifyStatus();
+        return;
+      }
+
+      if (m.t === 'state') {
+        // Ignore stale / out-of-order state packets when seq is strictly older.
+        if (
+          state &&
+          Number.isFinite(m.seq) &&
+          Number.isFinite(state.seq) &&
+          m.seq > 0 &&
+          state.seq > 0 &&
+          m.seq < state.seq
+        ) {
+          return;
+        }
+        state = {
+          playing: !!m.playing,
+          time: Math.max(0, Number(m.time) || 0),
+          rate: Math.min(4, Math.max(0.25, Number(m.rate) || 1)),
+          at: Number.isFinite(m.at) ? m.at : now(),
+          seq: Number.isFinite(m.seq) ? m.seq : (state?.seq || 0)
+        };
+        apply();
+      }
+    },
+
+    // Force-broadcast current video state (used when a new peer joins a local-file stream).
+    broadcastState() {
+      if (stopped || !v || v.readyState < 1) return;
+      const next = {
+        playing: !v.paused,
+        time: Math.max(0, Number.isFinite(v.currentTime) ? v.currentTime : 0),
+        rate: Math.min(4, Math.max(0.25, Number.isFinite(v.playbackRate) ? v.playbackRate : 1)),
+        at: now(),
+        seq: state?.seq || 0
+      };
+      state = next;
+      send({ t: 'ctl', ...next });
+      notifyStatus();
+    },
+
+    // Reset room playback state when switching videos.
+    resetState() {
+      state = null;
+      blocked = false;
+      driftRateActive = false;
+      notifyStatus();
+    },
+
+    ping() {
+      if (!stopped) send({ t: 'ping', c: Date.now() });
+    },
+
+    resync() {
+      suppressSeekUntil = 0;
+      suppressSeekTarget = null;
+      apply();
+    },
+
+    getState() {
+      return state ? { ...state, expectedTime: expected() } : null;
+    },
+
+    getStatus() {
+      return {
+        offsetMs: Math.round(offset),
+        rttMs: lastRtt == null ? null : Math.round(lastRtt),
+        blocked,
+        playing: state ? !!state.playing : false,
+        hasState: !!state,
+        seq: state?.seq || 0
+      };
+    },
+
+    stop() {
+      stopped = true;
+      clearInterval(timer);
+      abort?.abort();
+      abort = null;
+      v = null;
+    }
   };
 }

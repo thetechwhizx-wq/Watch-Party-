@@ -1,20 +1,231 @@
-if (!window.__wp) {
-  window.__wp = true;
-  let port, sync;
-  chrome.runtime.onMessage.addListener(cfg => {
-    const video = document.querySelectorAll('video')[cfg.index];
-    if (!video) return;
-    port?.disconnect(); sync?.stop();
-    sync = makeSync(m => port?.postMessage(m), () => alert('Watch Party: press play on the video to join.'));
+(() => {
+  if (window.__wpController) {
+    // Allow re-configuring an already injected frame cleanly.
+    return;
+  }
+
+  let port = null;
+  let sync = null;
+  let activeVideo = null;
+  let activeCfg = null;
+  let stopped = false;
+  let reconnectTimer = null;
+  let pingTimer = null;
+  let watchTimer = null;
+  let overlayHost = null;
+  let overlayText = null;
+
+  function findAllVideos(root = document, out = []) {
+    try {
+      for (const el of root.querySelectorAll('video')) out.push(el);
+      for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot) findAllVideos(el.shadowRoot, out);
+      }
+    } catch {
+      // Ignore inaccessible nodes.
+    }
+    return out;
+  }
+
+  function pickBestVideo(preferredIndex = -1) {
+    const videos = findAllVideos();
+    if (!videos.length) return null;
+    if (preferredIndex >= 0 && videos[preferredIndex]) {
+      return videos[preferredIndex];
+    }
+    const area = v => {
+      const r = v.getBoundingClientRect();
+      return (r.width || v.clientWidth || 0) * (r.height || v.clientHeight || 0);
+    };
+    return videos
+      .filter(v => v.readyState > 0 || area(v) > 10000)
+      .sort((a, b) => area(b) - area(a))[0] || videos[0];
+  }
+
+  function ensureOverlay() {
+    if (overlayHost && overlayHost.isConnected) return;
+    overlayHost = document.createElement('div');
+    overlayHost.style.cssText = 'position:fixed;bottom:14px;right:14px;z-index:2147483647;font-family:system-ui,sans-serif;';
+    const shadow = overlayHost.attachShadow({ mode: 'closed' });
+
+    const pill = document.createElement('div');
+    pill.style.cssText = [
+      'display:flex',
+      'align-items:center',
+      'gap:8px',
+      'background:rgba(21,18,38,0.92)',
+      'color:#f3efff',
+      'border:1px solid rgba(255,200,87,0.45)',
+      'border-radius:999px',
+      'padding:6px 12px',
+      'font-size:12px',
+      'font-weight:600',
+      'box-shadow:0 8px 24px rgba(0,0,0,0.4)',
+      'backdrop-filter:blur(6px)'
+    ].join(';');
+
+    const dot = document.createElement('span');
+    dot.style.cssText = 'width:8px;height:8px;border-radius:999px;background:#3dd68c;flex:none;';
+    dot.id = 'wp-dot';
+
+    overlayText = document.createElement('span');
+    overlayText.textContent = 'Watch Party: Connecting…';
+
+    const closeBtn = document.createElement('button');
+    closeBtn.textContent = '×';
+    closeBtn.title = 'Disconnect Watch Party';
+    closeBtn.style.cssText = 'border:0;background:transparent;color:#a69ec9;font-size:16px;line-height:1;cursor:pointer;padding:0 2px;';
+    closeBtn.onclick = () => disconnect();
+
+    pill.append(dot, overlayText, closeBtn);
+    shadow.append(pill);
+    overlayHost._dot = dot;
+    document.documentElement.append(overlayHost);
+  }
+
+  function setOverlay(text, color = '#3dd68c') {
+    if (!overlayHost || !overlayHost.isConnected) ensureOverlay();
+    overlayText.textContent = `Watch Party: ${text}`;
+    overlayHost._dot.style.background = color;
+  }
+
+  function removeOverlay() {
+    if (overlayHost) {
+      overlayHost.remove();
+      overlayHost = null;
+      overlayText = null;
+    }
+  }
+
+  function disconnect() {
+    stopped = true;
+    clearTimeout(reconnectTimer);
+    clearInterval(pingTimer);
+    clearInterval(watchTimer);
+    reconnectTimer = pingTimer = watchTimer = null;
+    if (port) {
+      try {
+        port.postMessage({ stop: true });
+        port.disconnect();
+      } catch {}
+      port = null;
+    }
+    sync?.stop();
+    sync = null;
+    activeVideo = null;
+    activeCfg = null;
+    removeOverlay();
+  }
+
+  function connectSocket() {
+    if (stopped || !activeCfg) return;
+    clearTimeout(reconnectTimer);
+    if (port) {
+      try { port.disconnect(); } catch {}
+      port = null;
+    }
+
+    setOverlay('Connecting…', '#f59e0b');
+    const localPort = chrome.runtime.connect();
+    port = localPort;
+
+    localPort.onMessage.addListener(m => {
+      if (stopped || localPort !== port) return;
+      if (m.t === 'open') {
+        setOverlay(`Room ${activeCfg.room}`, '#3dd68c');
+        sync?.ping();
+      } else if (m.t === 'wp-error') {
+        setOverlay(m.message || 'Error', '#f87171');
+      } else {
+        sync?.receive(m);
+      }
+    });
+
+    localPort.onDisconnect.addListener(() => {
+      if (stopped || localPort !== port) return;
+      port = null;
+      setOverlay('Reconnecting…', '#f59e0b');
+      reconnectTimer = setTimeout(connectSocket, 2500);
+    });
+
+    const dur = activeVideo && Number.isFinite(activeVideo.duration) ? Math.round(activeVideo.duration) : '?';
+    localPort.postMessage({
+      open: activeCfg.server,
+      room: activeCfg.room,
+      name: activeCfg.name,
+      label: `${document.title || location.hostname}, ${dur}s`
+    });
+  }
+
+  function start(cfg) {
+    disconnect();
+    stopped = false;
+    activeCfg = cfg;
+
+    const video = pickBestVideo(cfg.index);
+    if (!video) {
+      setOverlay('No video found in this frame', '#f87171');
+      return { ok: false, error: 'No video found' };
+    }
+
+    activeVideo = video;
+    ensureOverlay();
+
+    sync = makeSync(
+      m => {
+        if (port && !stopped) {
+          try { port.postMessage(m); } catch {}
+        }
+      },
+      () => setOverlay('Press play to join sync', '#f59e0b'),
+      {
+        onStatus(info) {
+          if (!info.hasState) return;
+          const rtt = info.rttMs == null ? '' : ` · ${info.rttMs}ms`;
+          if (info.blocked) setOverlay('Press play to join sync', '#f59e0b');
+          else setOverlay(`Synced (${activeCfg.room})${rtt}`, '#3dd68c');
+        }
+      }
+    );
+
     sync.attach(video);
-    (function connect() {
-      port = chrome.runtime.connect();
-      port.onMessage.addListener(m => m.t === 'open' ? sync.ping() : sync.receive(m));
-      port.onDisconnect.addListener(() => setTimeout(connect, 2000));
-      port.postMessage({ open: cfg.server, room: cfg.room, name: cfg.name,
-        label: `${document.title}, ${Math.round(video.duration) || '?'} seconds` });
-    })();
-    clearInterval(window.__wpPing);
-    window.__wpPing = setInterval(() => sync.ping(), 10000); // also keeps the worker awake
+    connectSocket();
+
+    pingTimer = setInterval(() => {
+      if (!stopped) sync?.ping();
+    }, 10000);
+
+    // Watch for video element swaps (common on ad-supported streaming sites like Cinejoy).
+    watchTimer = setInterval(() => {
+      if (stopped) return;
+      if (!activeVideo || !activeVideo.isConnected) {
+        const replacement = pickBestVideo(-1);
+        if (replacement && replacement !== activeVideo) {
+          activeVideo = replacement;
+          sync?.attach(replacement);
+          setOverlay(`Re-attached (${activeCfg.room})`, '#3dd68c');
+        } else {
+          setOverlay('Waiting for video…', '#f59e0b');
+        }
+      }
+    }, 1500);
+
+    return { ok: true };
+  }
+
+  window.__wpController = { start, disconnect, isRunning: () => !stopped };
+
+  chrome.runtime.onMessage.addListener((msg, _, sendResponse) => {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.wpAction === 'disconnect') {
+      disconnect();
+      sendResponse?.({ ok: true });
+      return;
+    }
+    if (msg.wpAction === 'status') {
+      sendResponse?.({ active: !stopped, room: activeCfg?.room || '' });
+      return;
+    }
+    sendResponse?.(start(msg));
   });
-}
+})();

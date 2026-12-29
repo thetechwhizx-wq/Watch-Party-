@@ -1,133 +1,192 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#17132b"><title>Watch Party</title>
-<style>
-*{box-sizing:border-box}html,body{margin:0;height:100%}
-body{font:16px system-ui,sans-serif;background:#17132b;color:#f3efff}
-#lobby,#room{max-width:640px;margin:auto;height:100dvh;display:flex;flex-direction:column;gap:8px;
-padding:env(safe-area-inset-top) 12px calc(8px + env(safe-area-inset-bottom))}
-#lobby{justify-content:flex-end;padding-bottom:12vh}[hidden]{display:none!important}
-input,button{font:inherit;min-height:48px;padding:0 14px;border-radius:12px;border:1px solid #5b4f8f;background:#241e42;color:inherit;min-width:0}
-button{background:#ffc857;color:#17132b;border:0;touch-action:manipulation}
-.row{display:flex;gap:8px}.row input{flex:1}
-#screen{flex:none;aspect-ratio:16/9;background:#000;margin:0 -12px}
-#screen video,#screen iframe{width:100%;height:100%;border:0;display:block}
-#log{flex:1;min-height:0;overflow-y:auto;overflow-wrap:anywhere}
-#reacts button{flex:1;padding:0;background:#241e42;font-size:22px}
-label{display:flex;align-items:center;min-height:48px;padding:0 14px;border-radius:12px;background:#ffc857;color:#17132b}
-@media(orientation:landscape) and (max-height:500px){#screen{height:65dvh;aspect-ratio:auto}#room{height:auto;max-width:none}#log{flex:none;height:30dvh}}
-</style></head><body>
-<main id="lobby">
-  <h1>Watch together, wherever you are</h1>
-  <input id="name" placeholder="Your name" autocomplete="nickname">
-  <input id="code" placeholder="Room code (leave blank for a new room)" autocapitalize="off">
-  <button id="join">Join room</button>
-</main>
-<main id="room" hidden>
-  <div id="screen"></div>
-  <button id="tap" hidden>Tap to join playback</button>
-  <div class="row"><input id="url" type="url" placeholder="YouTube or .mp4 link"><button id="load">Play</button></div>
-  <div class="row"><label>Open file<input type="file" id="file" accept="video/*" hidden></label>
-    <button id="invite">Invite friend</button><span id="status">Connecting…</span></div>
-  <div id="log"></div>
-  <div class="row" id="reacts"></div>
-  <div class="row"><input id="msg" placeholder="Message" maxlength="300" enterkeyhint="send"><button id="say">Send</button></div>
-</main>
-<script src="/sync.js"></script>
-<script src="https://www.youtube.com/iframe_api"></script>
-<script>
-const $ = id => document.getElementById(id);
-let ws, sync, player, shared, poll, code;
-const send = m => ws?.readyState === 1 && ws.send(JSON.stringify(m));
-const chat = text => send({ t: 'chat', text });
-function line(s) { const d = document.createElement('p'); d.textContent = s; $('log').append(d); $('log').scrollTop = 1e9; }
-function newSync() { sync?.stop(); sync = makeSync(send, () => ($('tap').hidden = false)); sync.ping(); }
-function clear() { clearInterval(poll); $('screen').replaceChildren(); $('tap').hidden = true; player = null; }
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#0c0a16">
+  <title>Watch Party</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main id="lobby">
+    <div class="lobby-card">
+      <div class="brand"><span class="brand-dot"></span>Watch Party</div>
+      <p class="lobby-sub">Watch local movies, YouTube, or streaming sites together in tight sync.</p>
 
-function fileOrLink(src, onInfo) {
-  clear();
-  const v = document.createElement('video');
-  v.controls = v.playsInline = true; v.src = src; player = v; $('screen').append(v);
-  v.onloadeddata = onInfo;
-  v.onerror = () => line('This video can’t be played here. Try an MP4 (H.264 + AAC).');
-  sync.attach(v);
-}
+      <div class="field">
+        <label for="name">Your name</label>
+        <input id="name" placeholder="e.g. Alex" autocomplete="nickname" maxlength="28">
+      </div>
 
-// Makes a YouTube player look like a <video>, so sync.js works unchanged.
-function youtube(id) {
-  if (!window.YT?.Player) return setTimeout(() => youtube(id), 300);
-  clear();
-  const el = document.createElement('div'); $('screen').append(el);
-  let yt, playing = false, last = 0, at = Date.now(), quiet = 0;
-  const v = new EventTarget(), emit = n => v.dispatchEvent(new Event(n));
-  Object.defineProperties(v, {
-    paused: { get: () => !playing },
-    duration: { get: () => yt.getDuration() || NaN },
-    readyState: { get: () => (yt.getPlayerState() === 3 ? 2 : 4) },
-    currentTime: { get: () => yt.getCurrentTime() || 0, set: t => {
-      quiet = Date.now() + 1500; last = t;
-      [-1, 5].includes(yt.getPlayerState()) ? yt.cueVideoById(id, t) : yt.seekTo(t, true);
-      setTimeout(() => emit('seeked'), 300);
-    } },
-    playbackRate: { get: () => yt.getPlaybackRate(),
-      set: r => yt.getAvailablePlaybackRates().includes(r) && yt.setPlaybackRate(r) }
-  });
-  v.pause = () => yt.pauseVideo();
-  v.play = () => { yt.playVideo(); return new Promise((ok, no) => setTimeout(() =>
-    [-1, 5].includes(yt.getPlayerState()) ? no({ name: 'NotAllowedError' }) : ok(), 3000)); };
-  yt = new YT.Player(el, { videoId: id, playerVars: { playsinline: 1 }, events: {
-    onReady: () => {
-      player = v; sync.attach(v);
-      poll = setInterval(() => { // YouTube has no "seeked" event, so watch for jumps
-        const t = v.currentTime, n = Date.now();
-        const jump = t - last - (playing ? (n - at) / 1000 * v.playbackRate : 0);
-        if (!document.hidden && n > quiet && Math.abs(jump) > 1.5) emit('seeked');
-        last = t; at = n;
-      }, 500);
-    },
-    onStateChange: e => {
-      if (e.data === 1) { playing = true; $('tap').hidden = true; emit('play'); }
-      else if (e.data === 2 || e.data === 0) { playing = false; emit('pause'); }
-    },
-    onPlaybackRateChange: () => emit('ratechange'),
-    onError: () => line('YouTube won’t let this video play here. Try another one.')
-  } });
-}
+      <div class="field">
+        <label for="code">Room code</label>
+        <input id="code" placeholder="Leave blank to create a new room" autocapitalize="off" maxlength="48">
+      </div>
 
-function openShared(url) {
-  if (url === shared) return; // reconnecting: keep the current player
-  shared = url; newSync();
-  const id = url.match(/(?:youtu\.be\/|[?&]v=|shorts\/|live\/)([\w-]{11})/)?.[1];
-  id && /youtu/.test(url) ? youtube(id) : fileOrLink(url);
-}
+      <button id="join" class="primary">Enter Room</button>
 
-const awake = () => navigator.wakeLock?.request('screen').catch(() => {});
-$('code').value = new URLSearchParams(location.search).get('room') || '';
-$('join').onclick = () => {
-  code = $('code').value.trim() || Math.random().toString(36).slice(2, 10);
-  history.replaceState(null, '', '?room=' + encodeURIComponent(code));
-  $('lobby').hidden = true; $('room').hidden = false; newSync(); awake();
-  (function connect() {
-    ws = new WebSocket(location.origin.replace(/^http/, 'ws'));
-    ws.onopen = () => { $('status').textContent = 'Connected'; send({ t: 'join', room: code, name: $('name').value }); sync.ping(); };
-    ws.onmessage = e => { const m = JSON.parse(e.data);
-      if (m.t === 'chat') line(m.name + ': ' + m.text);
-      else if (m.t === 'video') openShared(m.url);
-      else sync.receive(m); };
-    ws.onclose = () => { $('status').textContent = 'Reconnecting…'; setTimeout(connect, 2000); };
-  })();
-  setInterval(() => sync.ping(), 10000);
-};
-$('load').onclick = () => { const url = $('url').value.trim(); if (/^https?:\/\//.test(url)) send({ t: 'video', url }); };
-$('file').onchange = e => { const f = e.target.files[0]; if (!f) return; shared = null;
-  fileOrLink(URL.createObjectURL(f), () => chat(`opened ${f.name}, ${Math.round(player.duration)} seconds`)); };
-$('tap').onclick = () => { $('tap').hidden = true; player.play()?.then(() => sync.resync()).catch(() => ($('tap').hidden = false)); };
-$('invite').onclick = () => navigator.share ? navigator.share({ url: location.href }).catch(() => {})
-  : navigator.clipboard.writeText(location.href).then(() => line('Invite link copied.'));
-$('say').onclick = () => { if ($('msg').value.trim()) chat($('msg').value); $('msg').value = ''; };
-$('msg').onkeydown = e => e.key === 'Enter' && $('say').click();
-for (const r of ['😂','❤️','😭','🔥','😮','👏']) {
-  const b = document.createElement('button'); b.textContent = r; b.onclick = () => chat(r); $('reacts').append(b);
-}
-document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('room').hidden) { awake(); sync.ping(); sync.resync(); } });
-</script></body></html>
+      <div class="lobby-features">
+        <span>🎬 Stream local file (only 1 needs it)</span>
+        <span>📺 Share Cinejoy tab with audio</span>
+        <span>⏯️ Two-way pause &amp; skip sync</span>
+        <span>🔗 YouTube, MP4 &amp; HLS (.m3u8)</span>
+      </div>
+    </div>
+  </main>
+
+  <main id="room" hidden>
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand" style="font-size:17px"><span class="brand-dot"></span>Watch Party</div>
+        <div class="room-badge">Room <code id="roomCode">—</code></div>
+        <span id="connPill" class="status-pill warn"><span class="dot"></span><span id="connText">Connecting…</span></span>
+        <span id="syncPill" class="status-pill" hidden><span class="dot"></span><span id="syncText">—</span></span>
+      </div>
+      <div class="topbar-right">
+        <button id="invite" class="small primary">Copy Invite Link</button>
+        <button id="leave" class="small ghost">Leave</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <section class="stage-col">
+        <div class="screen-wrap" id="screenWrap">
+          <div id="stageBadge" class="stage-badge" hidden></div>
+          <div id="screen">
+            <div class="empty-stage">
+              <h2>Ready when you are</h2>
+              <p>Stream a local movie (your friend doesn't need to download it), share a browser tab like Cinejoy, or paste a video link below.</p>
+            </div>
+          </div>
+          <div id="tapOverlay" class="stage-overlay" hidden>
+            <button id="tapBtn" class="primary">Tap to watch &amp; sync</button>
+            <span class="hint">Your browser paused autoplay until you tap.</span>
+          </div>
+        </div>
+
+        <!-- Viewer control bar for P2P local-file streams (controls the host's video in real time) -->
+        <div id="remoteControls" class="remote-controls" hidden>
+          <div id="remoteSeekRow" class="seek-row">
+            <input id="remoteSeek" type="range" min="0" max="100" step="0.1" value="0">
+            <span id="remoteTime" class="time-label">0:00 / 0:00</span>
+          </div>
+          <div class="ctrl-row">
+            <div class="ctrl-group" id="remotePlayControls">
+              <button id="rBack" class="small" title="Back 10 seconds">-10s</button>
+              <button id="rToggle" class="small primary">Play</button>
+              <button id="rFwd" class="small" title="Forward 10 seconds">+10s</button>
+              <select id="rRate" title="Playback speed">
+                <option value="0.5">0.5×</option>
+                <option value="0.75">0.75×</option>
+                <option value="1" selected>1×</option>
+                <option value="1.25">1.25×</option>
+                <option value="1.5">1.5×</option>
+                <option value="2">2×</option>
+              </select>
+            </div>
+            <div class="ctrl-group">
+              <button id="rMute" class="small ghost">Mute</button>
+              <input id="rVol" type="range" min="0" max="1" step="0.05" value="1" title="Your volume">
+              <button id="rFull" class="small ghost">Fullscreen</button>
+              <button id="rReconnect" class="small ghost" title="Reconnect stream">Retry</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="source-panel">
+          <div class="tabs" role="tablist">
+            <button class="tab active" data-tab="file" role="tab">Local Movie</button>
+            <button class="tab" data-tab="screen" role="tab">Share Tab / Cinejoy</button>
+            <button class="tab" data-tab="link" role="tab">Link / YouTube</button>
+            <button class="tab" data-tab="ext" role="tab">Extension Sync</button>
+          </div>
+
+          <div class="tab-body" id="tab-file">
+            <div class="row">
+              <label class="file-btn">
+                Pick movie file
+                <input type="file" id="file" accept="video/*,.mkv,.avi,.mov,.mp4,.webm" hidden>
+              </label>
+              <button id="stopStreamFile" class="danger" hidden>Stop streaming</button>
+              <span id="fileInfo" class="hint"></span>
+            </div>
+            <label class="toggle">
+              <input type="checkbox" id="streamFileToggle" checked>
+              Stream directly to friends (only <strong>you</strong> need the file downloaded)
+            </label>
+            <p id="fileWarn" class="hint warn" hidden></p>
+            <p class="hint">
+              Streams peer-to-peer over WebRTC directly from your device—no upload wait and no server limits. Either of you can pause, skip, or change speed. Uncheck the box above if <strong>both</strong> of you already downloaded the exact same file and want lossless direct sync.
+            </p>
+          </div>
+
+          <div class="tab-body" id="tab-screen" hidden>
+            <div class="row">
+              <button id="shareScreen" class="primary">Share browser tab or window</button>
+              <button id="stopStreamScreen" class="danger" hidden>Stop sharing</button>
+            </div>
+            <p id="screenWarn" class="hint warn" hidden></p>
+            <p class="hint">
+              Best zero-setup way to watch <strong>Cinejoy</strong> or any streaming site together when your friend doesn't want to install anything. In Chrome/Edge, pick the <strong>Tab</strong> running the movie and turn on <strong>“Also share tab audio”</strong>.
+            </p>
+          </div>
+
+          <div class="tab-body" id="tab-link" hidden>
+            <div class="row">
+              <input id="url" type="url" placeholder="Paste YouTube, .mp4, .webm, or .m3u8 HLS link">
+              <button id="load" class="primary">Load for room</button>
+            </div>
+            <p id="linkWarn" class="hint warn" hidden></p>
+            <p class="hint">
+              Supports <strong>YouTube</strong> links, direct video files (<code>.mp4</code>, <code>.webm</code>), and <strong>HLS streams</strong> (<code>.m3u8</code>). Everyone plays the link in sync using the conductor clock.
+            </p>
+          </div>
+
+          <div class="tab-body" id="tab-ext" hidden>
+            <p class="hint">
+              Want full-resolution native playback on <strong>Cinejoy</strong> or other websites where both of you open the same page? Use the <strong>Watch Party Sync</strong> browser extension in this repo's <code>extension/</code> folder.
+            </p>
+            <div class="ext-box">
+              <div><span class="hint">Server:</span> <code id="extServer">—</code></div>
+              <button id="copyServer" class="small">Copy</button>
+            </div>
+            <div class="ext-box">
+              <div><span class="hint">Room code:</span> <code id="extRoom">—</code></div>
+              <button id="copyRoom" class="small">Copy</button>
+            </div>
+            <div class="ext-box">
+              <div><span class="hint">Invite link (paste in extension!):</span> <code id="extInvite">—</code></div>
+              <button id="copyInviteExt" class="small primary">Copy</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <aside class="side-col">
+        <div class="card">
+          <div class="card-title">
+            <span>In room</span>
+            <span id="peerCount">0</span>
+          </div>
+          <div id="peers" class="peers-list"></div>
+        </div>
+
+        <div class="card chat-card">
+          <div class="card-title"><span>Chat</span></div>
+          <div id="log"></div>
+          <div id="reacts" class="reacts"></div>
+          <div class="chat-input">
+            <input id="msg" placeholder="Message…" maxlength="400" enterkeyhint="send">
+            <button id="say" class="primary">Send</button>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <div id="toast" hidden></div>
+
+  <script src="/sync.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

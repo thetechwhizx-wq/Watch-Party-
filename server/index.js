@@ -1,243 +1,458 @@
-
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT) || 3000;
+const ROOT_DIR = path.resolve(__dirname, '..');
 
-const files = {
-    '/': 'web/index.html',
-    '/sync.js': 'extension/sync.js'
-};
+// Explicit allowlist of static files served by the HTTP server.
+const STATIC_FILES = new Map([
+  ['/', { rel: 'web/index.html', type: 'text/html; charset=utf-8' }],
+  ['/index.html', { rel: 'web/index.html', type: 'text/html; charset=utf-8' }],
+  ['/styles.css', { rel: 'web/styles.css', type: 'text/css; charset=utf-8' }],
+  ['/app.js', { rel: 'web/app.js', type: 'text/javascript; charset=utf-8' }],
+  ['/sync.js', { rel: 'extension/sync.js', type: 'text/javascript; charset=utf-8' }]
+]);
 
-// HTTP server
-const server = http.createServer((req, res) => {
-    const pathname = new URL(req.url, 'http://localhost').pathname;
-
-    // Health check
-    if (pathname === '/health') {
-        res.writeHead(200, {
-            'Content-Type': 'application/json'
-        });
-
-        return res.end(JSON.stringify({
-            status: 'ok',
-            service: 'watch-party-server',
-            rooms: rooms.size,
-            time: Date.now()
-        }));
-    }
-
-    const file = files[pathname];
-
-    if (!file) {
-        res.writeHead(404);
-        return res.end('Not found');
-    }
-
-    const filePath = path.join(__dirname, '..', file);
-
-    if (!fs.existsSync(filePath)) {
-        res.writeHead(404);
-        return res.end('File not found');
-    }
-
-    res.writeHead(200, {
-        'Content-Type': file.endsWith('.js')
-            ? 'text/javascript; charset=utf-8'
-            : 'text/html; charset=utf-8'
-    });
-
-    fs.createReadStream(filePath).pipe(res);
-});
-
-// WebSocket server
-const wss = new WebSocketServer({
-    server,
-    maxPayload: 8192
-});
-
-// Room storage
 const rooms = new Map();
 
-const send = (ws, message) => {
-    if (ws.readyState === 1) {
-        ws.send(JSON.stringify(message));
+function safePeerId() {
+  return crypto.randomBytes(6).toString('hex');
+}
+
+function clean(value, maxLength) {
+  return String(value ?? '').slice(0, maxLength);
+}
+
+function cleanUrl(value) {
+  const s = clean(value, 2000).trim();
+  return /^https?:\/\//i.test(s) ? s : '';
+}
+
+function send(ws, message) {
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify(message));
+  }
+}
+
+function broadcast(room, message, excludeWs = null) {
+  for (const peer of room.peers.values()) {
+    if (peer.ws !== excludeWs) {
+      send(peer.ws, message);
     }
-};
+  }
+}
 
-const broadcast = (room, message) => {
-    room.peers.forEach(peer => send(peer, message));
-};
+function roomPeersSummary(room) {
+  return [...room.peers.values()].map(p => ({
+    id: p.id,
+    name: p.name,
+    kind: p.kind,
+    streaming: !!(room.stream && room.stream.hostId === p.id)
+  }));
+}
 
-const clean = (value, maxLength) =>
-    String(value ?? '').slice(0, maxLength);
+function broadcastPeers(room) {
+  broadcast(room, {
+    t: 'peers',
+    peers: roomPeersSummary(room),
+    stream: room.stream
+  });
+}
 
-// WebSocket connections
+function getOrCreateRoom(code) {
+  let room = rooms.get(code);
+  if (!room) {
+    room = {
+      code,
+      peers: new Map(), // peerId -> { id, ws, name, kind }
+      state: null,
+      video: null,
+      videoMeta: null,
+      stream: null, // { hostId, hostName, mode, title, duration, canSeek, startedAt }
+      seq: 0
+    };
+    rooms.set(code, room);
+  }
+  return room;
+}
+
+const server = http.createServer((req, res) => {
+  let pathname = '/';
+  try {
+    pathname = new URL(req.url, 'http://localhost').pathname;
+  } catch {
+    res.writeHead(400);
+    return res.end('Bad request');
+  }
+
+  if (pathname === '/health') {
+    let totalPeers = 0;
+    for (const r of rooms.values()) totalPeers += r.peers.size;
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store'
+    });
+    return res.end(
+      JSON.stringify({
+        status: 'ok',
+        service: 'watch-party-server',
+        rooms: rooms.size,
+        peers: totalPeers,
+        time: Date.now()
+      })
+    );
+  }
+
+  const entry = STATIC_FILES.get(pathname);
+  if (!entry) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Not found');
+  }
+
+  const filePath = path.resolve(ROOT_DIR, entry.rel);
+  if (!filePath.startsWith(ROOT_DIR + path.sep) || !fs.existsSync(filePath)) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('File not found');
+  }
+
+  res.writeHead(200, {
+    'Content-Type': entry.type,
+    'Cache-Control': 'no-cache'
+  });
+  fs.createReadStream(filePath).pipe(res);
+});
+
+// 64 KB accommodates WebRTC SDP offers/answers with multiple codecs and candidates.
+const wss = new WebSocketServer({
+  server,
+  maxPayload: 65536
+});
+
 wss.on('connection', ws => {
-    let room = null;
-    let code = null;
-    let name = 'Guest';
-    let messageCount = 0;
-    let closed = false;
+  const peerId = safePeerId();
+  let room = null;
+  let peer = null;
+  let closed = false;
 
-    const reset = setInterval(() => {
-        messageCount = 0;
-    }, 1000);
+  // Per-category rate limiting so ICE candidate bursts are never dropped.
+  const counts = { general: 0, signal: 0, ctl: 0 };
+  const resetTimer = setInterval(() => {
+    counts.general = 0;
+    counts.signal = 0;
+    counts.ctl = 0;
+  }, 1000);
 
-    ws.on('message', raw => {
-        if (++messageCount > 20) return;
+  ws.on('message', raw => {
+    let message;
+    try {
+      message = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (!message || typeof message !== 'object') return;
 
-        let message;
+    const type = message.t;
 
-        try {
-            message = JSON.parse(raw);
-        } catch {
-            return;
-        }
+    // Heartbeat (always allowed)
+    if (type === 'ping') {
+      if (++counts.general > 40) return;
+      return send(ws, { t: 'pong', c: message.c, s: Date.now() });
+    }
 
-        if (!message || typeof message !== 'object') return;
+    // Join room
+    if (type === 'join') {
+      if (room) return;
+      const code = clean(message.room, 48).trim();
+      if (!code) return;
 
-        // Heartbeat
-        if (message.t === 'ping') {
-            return send(ws, {
-                t: 'pong',
-                c: message.c,
-                s: Date.now()
-            });
-        }
+      const name = clean(message.name, 28).trim() || 'Guest';
+      const rawKind = clean(message.kind, 16).trim();
+      const kind = ['web', 'extension', 'android'].includes(rawKind) ? rawKind : 'web';
 
-        // Join room
-        if (message.t === 'join') {
-            if (room) return;
+      room = getOrCreateRoom(code);
+      peer = { id: peerId, ws, name, kind };
+      room.peers.set(peerId, peer);
 
-            code = clean(message.room, 40).trim();
-            name = clean(message.name, 24).trim() || 'Guest';
+      // Welcome packet for modern clients (legacy clients simply ignore unknown `t: 'welcome'`).
+      send(ws, {
+        t: 'welcome',
+        id: peerId,
+        room: code,
+        peers: roomPeersSummary(room),
+        stream: room.stream,
+        video: room.video,
+        videoMeta: room.videoMeta,
+        state: room.state
+      });
 
-            if (!code) return;
+      // Backwards-compatible state replay for legacy extension / Android clients.
+      if (room.video) {
+        send(ws, { t: 'video', url: room.video, meta: room.videoMeta || undefined });
+      }
+      if (room.state) {
+        send(ws, room.state);
+      }
 
-            room = rooms.get(code);
+      broadcastPeers(room);
+      broadcast(room, {
+        t: 'chat',
+        name: '•',
+        system: true,
+        text: `${name} joined (${room.peers.size} connected)`
+      });
+      return;
+    }
 
-            if (!room) {
-                room = {
-                    peers: new Set(),
-                    state: null,
-                    video: null,
-                    seq: 0
-                };
+    if (!room || !peer) return;
 
-                rooms.set(code, room);
-            }
+    // Optional display name update
+    if (type === 'rename') {
+      if (++counts.general > 10) return;
+      const nextName = clean(message.name, 28).trim();
+      if (!nextName) return;
+      peer.name = nextName;
+      if (room.stream && room.stream.hostId === peerId) {
+        room.stream.hostName = nextName;
+      }
+      broadcastPeers(room);
+      return;
+    }
 
-            room.peers.add(ws);
+    // Chat message
+    if (type === 'chat') {
+      if (++counts.general > 20) return;
+      const text = clean(message.text, 400).trim();
+      if (!text) return;
+      return broadcast(room, {
+        t: 'chat',
+        from: peerId,
+        name: peer.name,
+        text,
+        at: Date.now()
+      });
+    }
 
-            // Send current room state to newcomer
-            if (room.video) {
-                send(ws, {
-                    t: 'video',
-                    url: room.video
-                });
-            }
+    // Shared video URL (YouTube, direct mp4/webm/m3u8, or webpage URL for Android/extension)
+    if (type === 'video') {
+      if (++counts.general > 20) return;
+      const url = cleanUrl(message.url);
+      if (!url) return;
 
-            if (room.state) {
-                send(ws, room.state);
-            }
+      // Loading a shared URL ends any active P2P stream.
+      if (room.stream) {
+        const oldHost = room.stream.hostName;
+        room.stream = null;
+        broadcast(room, { t: 'stream-stop', hostId: null, reason: `${peer.name} switched to a link`, prevHost: oldHost });
+      }
 
-            broadcast(room, {
-                t: 'chat',
-                name: '•',
-                text: `${name} joined (${room.peers.size} connected)`
-            });
+      room.video = url;
+      room.videoMeta = message.meta && typeof message.meta === 'object'
+        ? {
+            title: clean(message.meta.title, 120),
+            source: clean(message.meta.source, 24)
+          }
+        : null;
+      room.state = null;
 
-            return;
-        }
+      broadcastPeers(room);
+      return broadcast(room, {
+        t: 'video',
+        url,
+        from: peerId,
+        by: peer.name,
+        meta: room.videoMeta || undefined
+      });
+    }
 
-        if (!room) return;
+    // Clear shared video (e.g., when switching to local direct-sync mode)
+    if (type === 'video-clear') {
+      if (++counts.general > 10) return;
+      room.video = null;
+      room.videoMeta = null;
+      room.state = null;
+      broadcast(room, { t: 'video-clear', from: peerId, by: peer.name });
+      return;
+    }
 
-        // Chat
-        if (message.t === 'chat') {
-            return broadcast(room, {
-                t: 'chat',
-                name,
-                text: clean(message.text, 300)
-            });
-        }
+    // Playback synchronization (shared conductor state)
+    if (type === 'ctl') {
+      if (++counts.ctl > 30) return;
+      if (!Number.isFinite(message.time) || !Number.isFinite(message.rate)) return;
 
-        // Share video URL
-        if (message.t === 'video') {
-            const url = clean(message.url, 2000);
+      const now = Date.now();
+      room.state = {
+        t: 'state',
+        playing: !!message.playing,
+        time: Math.max(0, message.time),
+        rate: Math.min(4, Math.max(0.25, message.rate)),
+        at: Number.isFinite(message.at) && Math.abs(message.at - now) < 5000 ? message.at : now,
+        seq: ++room.seq,
+        by: peerId
+      };
 
-            if (!/^https?:\/\//i.test(url)) return;
+      return broadcast(room, room.state);
+    }
 
-            room.video = url;
-            room.state = null;
+    // Announce a WebRTC stream (local file P2P stream or shared tab/screen)
+    if (type === 'stream-start') {
+      if (++counts.general > 10) return;
+      const mode = message.mode === 'screen' ? 'screen' : 'file';
+      const title = clean(message.title, 140).trim() || (mode === 'screen' ? 'Shared Screen' : 'Local Video');
+      const duration = Number.isFinite(message.duration) && message.duration > 0 ? message.duration : 0;
 
-            return broadcast(room, {
-                t: 'video',
-                url
-            });
-        }
+      // Clear any shared link so late joiners enter stream mode cleanly.
+      room.video = null;
+      room.videoMeta = null;
+      room.state = null;
 
-        // Playback synchronization
-        if (message.t === 'ctl') {
-            if (
-                !Number.isFinite(message.time) ||
-                !Number.isFinite(message.rate)
-            ) {
-                return;
-            }
+      room.stream = {
+        hostId: peerId,
+        hostName: peer.name,
+        mode,
+        title,
+        duration,
+        canSeek: mode === 'file',
+        startedAt: Date.now()
+      };
 
-            const now = Date.now();
+      broadcastPeers(room);
+      broadcast(room, {
+        t: 'stream-start',
+        stream: room.stream
+      });
+      broadcast(room, {
+        t: 'chat',
+        name: '•',
+        system: true,
+        text: `${peer.name} started streaming "${title}"`
+      });
+      return;
+    }
 
-            room.state = {
-                t: 'state',
-                playing: !!message.playing,
-                time: Math.max(0, message.time),
-                rate: Math.min(4, Math.max(0.25, message.rate)),
-                at: Number.isFinite(message.at) &&
-                    Math.abs(message.at - now) < 5000
-                    ? message.at
-                    : now,
-                seq: ++room.seq
-            };
+    // Stop an active WebRTC stream
+    if (type === 'stream-stop') {
+      if (++counts.general > 10) return;
+      if (!room.stream || room.stream.hostId !== peerId) return;
+      const title = room.stream.title;
+      room.stream = null;
+      broadcastPeers(room);
+      broadcast(room, { t: 'stream-stop', hostId: peerId, reason: `${peer.name} stopped streaming` });
+      broadcast(room, {
+        t: 'chat',
+        name: '•',
+        system: true,
+        text: `${peer.name} stopped streaming "${title}"`
+      });
+      return;
+    }
 
-            return broadcast(room, room.state);
-        }
-    });
+    // Host sends lightweight playback telemetry (time/duration/paused/rate) for stream viewers
+    if (type === 'stream-status') {
+      if (++counts.ctl > 10) return;
+      if (!room.stream || room.stream.hostId !== peerId) return;
+      const payload = {
+        t: 'stream-status',
+        hostId: peerId,
+        playing: !!message.playing,
+        time: Math.max(0, Number(message.time) || 0),
+        duration: Math.max(0, Number(message.duration) || room.stream.duration || 0),
+        rate: Math.min(4, Math.max(0.25, Number(message.rate) || 1)),
+        at: Date.now()
+      };
+      if (payload.duration > 0) room.stream.duration = payload.duration;
+      return broadcast(room, payload, ws);
+    }
 
-    // Connection closed
-    ws.on('close', () => {
-        if (closed) return;
-        closed = true;
+    // Viewers send playback commands to the stream host (two-way control!)
+    if (type === 'host-ctl') {
+      if (++counts.ctl > 25) return;
+      if (!room.stream) return;
+      const host = room.peers.get(room.stream.hostId);
+      if (!host) return;
+      const action = clean(message.action, 16);
+      if (!['play', 'pause', 'toggle', 'seek', 'seekBy', 'rate'].includes(action)) return;
+      send(host.ws, {
+        t: 'host-ctl',
+        from: peerId,
+        by: peer.name,
+        action,
+        value: Number.isFinite(message.value) ? message.value : undefined
+      });
+      return;
+    }
 
-        clearInterval(reset);
+    // Viewer asks the stream host to initiate/re-initiate a WebRTC peer connection
+    if (type === 'stream-request') {
+      if (++counts.signal > 20) return;
+      if (!room.stream) return;
+      const host = room.peers.get(room.stream.hostId);
+      if (!host || host.id === peerId) return;
+      send(host.ws, {
+        t: 'stream-request',
+        from: peerId,
+        by: peer.name
+      });
+      return;
+    }
 
-        if (!room) return;
+    // Targeted WebRTC signaling relay (offer / answer / ice)
+    if (type === 'signal') {
+      if (++counts.signal > 150) return;
+      const to = clean(message.to, 32);
+      const target = room.peers.get(to);
+      if (!target || target.id === peerId) return;
+      if (!message.data || typeof message.data !== 'object') return;
+      send(target.ws, {
+        t: 'signal',
+        from: peerId,
+        data: message.data
+      });
+    }
+  });
 
-        room.peers.delete(ws);
+  ws.on('close', () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(resetTimer);
 
-        if (room.peers.size > 0) {
-            broadcast(room, {
-                t: 'chat',
-                name: '•',
-                text: `${name} left (${room.peers.size} connected)`
-            });
-        } else {
-            rooms.delete(code);
-        }
-    });
+    if (!room || !peer) return;
+    room.peers.delete(peerId);
 
-    ws.on('error', error => {
-        console.error('WebSocket error:', error.message);
-    });
+    const wasStreaming = room.stream && room.stream.hostId === peerId;
+    if (wasStreaming) {
+      room.stream = null;
+      broadcast(room, {
+        t: 'stream-stop',
+        hostId: peerId,
+        reason: `${peer.name} disconnected`
+      });
+    }
+
+    if (room.peers.size > 0) {
+      broadcastPeers(room);
+      broadcast(room, {
+        t: 'chat',
+        name: '•',
+        system: true,
+        text: `${peer.name} left (${room.peers.size} connected)`
+      });
+    } else {
+      rooms.delete(room.code);
+    }
+  });
+
+  ws.on('error', err => {
+    console.error('WebSocket error:', err.message);
+  });
 });
 
-// Server startup
 server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Watch Party server running on port ${PORT}`);
+  console.log(`Watch Party server running on http://localhost:${PORT}`);
 });
 
-server.on('error', error => {
-    console.error('HTTP server error:', error);
+server.on('error', err => {
+  console.error('HTTP server error:', err);
 });

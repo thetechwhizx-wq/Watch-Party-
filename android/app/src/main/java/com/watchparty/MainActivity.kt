@@ -1,9 +1,9 @@
-
 package com.watchparty
 
 import android.app.Activity
 import android.app.AlertDialog
 import android.os.Bundle
+import android.os.Message
 import android.view.View
 import android.view.WindowManager
 import android.webkit.*
@@ -27,6 +27,7 @@ class MainActivity : Activity() {
     private var socket: WebSocket? = null
     private var lastState: String? = null
     private val frames = mutableSetOf<JavaScriptReplyProxy>()
+    private var pendingRetry: Runnable? = null
 
     private var server = ""
     private var room = ""
@@ -60,16 +61,15 @@ class MainActivity : Activity() {
             button("Back") {
                 if (web.canGoBack()) web.goBack()
             } to 1f,
-
             button("Room") {
                 askRoom()
             } to 1f,
-
             button("Send page to friend") {
+                val curUrl = web.url ?: return@button
                 send(
                     JSONObject()
                         .put("t", "video")
-                        .put("url", web.url)
+                        .put("url", curUrl)
                         .toString()
                 )
             } to 2f
@@ -110,15 +110,12 @@ class MainActivity : Activity() {
         }
 
     private fun open(text: String) {
-        val url = if (
-            text.startsWith("http://") ||
-            text.startsWith("https://")
-        ) {
+        if (text.isEmpty()) return
+        val url = if (text.startsWith("http://") || text.startsWith("https://")) {
             text
         } else {
             "https://$text"
         }
-
         web.loadUrl(url)
     }
 
@@ -126,6 +123,8 @@ class MainActivity : Activity() {
         web.settings.javaScriptEnabled = true
         web.settings.domStorageEnabled = true
         web.settings.mediaPlaybackRequiresUserGesture = false
+        // Block ad popup windows opened by streaming sites.
+        web.settings.setSupportMultipleWindows(true)
 
         web.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
@@ -146,13 +145,19 @@ class MainActivity : Activity() {
         }
 
         web.webChromeClient = object : WebChromeClient() {
-            override fun onShowCustomView(
-                view: View,
-                cb: CustomViewCallback
-            ) {
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message?
+            ): Boolean {
+                // Swallow popup windows (common ad redirects on streaming sites).
+                return false
+            }
+
+            override fun onShowCustomView(view: View, cb: CustomViewCallback) {
                 fullView = view
                 fullCallback = cb
-
                 (window.decorView as FrameLayout).addView(
                     view,
                     FrameLayout.LayoutParams(-1, -1)
@@ -160,19 +165,15 @@ class MainActivity : Activity() {
             }
 
             override fun onHideCustomView() {
-                (window.decorView as FrameLayout).removeView(fullView)
+                fullView?.let { (window.decorView as FrameLayout).removeView(it) }
                 fullView = null
                 fullCallback = null
             }
         }
 
         if (
-            !WebViewFeature.isFeatureSupported(
-                WebViewFeature.DOCUMENT_START_SCRIPT
-            ) ||
-            !WebViewFeature.isFeatureSupported(
-                WebViewFeature.WEB_MESSAGE_LISTENER
-            )
+            !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) ||
+            !WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
         ) {
             status.text = "Update Android System WebView to use sync"
             return
@@ -183,21 +184,17 @@ class MainActivity : Activity() {
             "wpBridge",
             setOf("*")
         ) { _, message, _, _, reply ->
-
-            val m = runCatching {
-                JSONObject(message.data ?: "")
-            }.getOrNull() ?: return@addWebMessageListener
+            val m = runCatching { JSONObject(message.data ?: "") }.getOrNull()
+                ?: return@addWebMessageListener
 
             when (m.optString("t")) {
                 "hello" -> {
                     frames.add(reply)
-                    lastState?.let { reply.postMessage(it) }
-
-                    toast(
-                        "Video found: ${m.optInt("seconds")} seconds"
-                    )
+                    lastState?.let { stateJson ->
+                        runCatching { reply.postMessage(stateJson) }
+                    }
+                    toast("Video found: ${m.optInt("seconds")} seconds")
                 }
-
                 "ctl", "ping" -> send(m.toString())
             }
         }
@@ -219,12 +216,7 @@ class MainActivity : Activity() {
 
         val s = EditText(this).apply {
             hint = "Server (https://...)"
-            setText(
-                prefs.getString(
-                    "server",
-                    "https://watch-party-pw7h.onrender.com"
-                )
-            )
+            setText(prefs.getString("server", "https://watch-party-pw7h.onrender.com"))
         }
 
         val r = EditText(this).apply {
@@ -242,7 +234,6 @@ class MainActivity : Activity() {
             .setTitle("Join a room")
             .setView(box)
             .setPositiveButton("Join") { _, _ ->
-
                 server = s.text.toString().trim()
                 room = r.text.toString().trim()
 
@@ -251,6 +242,7 @@ class MainActivity : Activity() {
                     .putString("room", room)
                     .apply()
 
+                cancelRetry()
                 lastState = null
                 socket?.cancel()
                 socket = null
@@ -260,13 +252,15 @@ class MainActivity : Activity() {
             .show()
     }
 
+    private fun cancelRetry() {
+        pendingRetry?.let { web.removeCallbacks(it) }
+        pendingRetry = null
+    }
+
     private fun connect() {
-        if (
-            room.isEmpty() ||
-            !server.startsWith("https://") &&
-            !server.startsWith("wss://")
-        ) {
-            status.text = "Enter a valid server and room code"
+        cancelRetry()
+        if (room.isEmpty() || (!server.startsWith("https://") && !server.startsWith("wss://"))) {
+            status.text = "Enter a valid https:// server and room code"
             return
         }
 
@@ -275,9 +269,7 @@ class MainActivity : Activity() {
             .removeSuffix("/")
 
         val request = runCatching {
-            Request.Builder()
-                .url(wsServer)
-                .build()
+            Request.Builder().url(wsServer).build()
         }.getOrNull() ?: run {
             status.text = "Invalid server address"
             return
@@ -288,42 +280,26 @@ class MainActivity : Activity() {
         socket = client.newWebSocket(
             request,
             object : WebSocketListener() {
-
-                override fun onOpen(
-                    ws: WebSocket,
-                    response: Response
-                ) = ui(ws) {
+                override fun onOpen(ws: WebSocket, response: Response) = ui(ws) {
                     status.text = "In room $room"
-
                     send(
                         JSONObject()
                             .put("t", "join")
                             .put("room", room)
                             .put("name", android.os.Build.MODEL)
+                            .put("kind", "android")
                             .toString()
                     )
-
                     toFrames("{\"t\":\"open\"}")
                 }
 
-                override fun onMessage(
-                    ws: WebSocket,
-                    text: String
-                ) = ui(ws) {
+                override fun onMessage(ws: WebSocket, text: String) = ui(ws) {
                     receive(text)
                 }
 
-                override fun onClosed(
-                    ws: WebSocket,
-                    code: Int,
-                    reason: String
-                ) = retry(ws)
+                override fun onClosed(ws: WebSocket, code: Int, reason: String) = retry(ws)
 
-                override fun onFailure(
-                    ws: WebSocket,
-                    t: Throwable,
-                    response: Response?
-                ) = ui(ws) {
+                override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) = ui(ws) {
                     status.text = "Connection failed: ${t.message ?: "Unknown error"}"
                     retry(ws)
                 }
@@ -332,33 +308,35 @@ class MainActivity : Activity() {
     }
 
     private fun receive(text: String) {
-        val m = JSONObject(text)
+        val m = runCatching { JSONObject(text) }.getOrNull() ?: return
 
         when (m.optString("t")) {
-            "chat" -> toast(
-                "${m.optString("name")} ${m.optString("text")}"
-            )
+            "chat" -> toast("${m.optString("name")} ${m.optString("text")}")
 
             "video" -> {
                 lastState = null
                 val url = m.optString("url")
-                if (url != web.url) open(url)
+                if (url.isNotEmpty() && url != web.url) open(url)
             }
 
-            else -> {
-                if (m.optString("t") == "state") {
-                    lastState = text
-                }
-
+            "state" -> {
+                lastState = text
                 toFrames(text)
+            }
+
+            "pong" -> toFrames(text)
+
+            "welcome" -> {
+                m.optJSONObject("state")?.let {
+                    val stateJson = it.toString()
+                    lastState = stateJson
+                    toFrames(stateJson)
+                }
             }
         }
     }
 
-    private fun ui(
-        ws: WebSocket,
-        block: () -> Unit
-    ) {
+    private fun ui(ws: WebSocket, block: () -> Unit) {
         runOnUiThread {
             if (ws === socket) block()
         }
@@ -366,10 +344,12 @@ class MainActivity : Activity() {
 
     private fun retry(ws: WebSocket) = ui(ws) {
         status.text = "Reconnecting…"
-
-        web.postDelayed({
+        cancelRetry()
+        val task = Runnable {
             if (ws === socket) connect()
-        }, 3000)
+        }
+        pendingRetry = task
+        web.postDelayed(task, 3000)
     }
 
     private fun send(text: String) {
@@ -377,17 +357,20 @@ class MainActivity : Activity() {
     }
 
     private fun toFrames(text: String) {
-        frames.forEach {
-            it.postMessage(text)
+        val it = frames.iterator()
+        while (it.hasNext()) {
+            val proxy = it.next()
+            try {
+                proxy.postMessage(text)
+            } catch (_: Exception) {
+                // Prune stale reply proxies from navigated or destroyed iframes.
+                it.remove()
+            }
         }
     }
 
     private fun toast(text: String) {
-        Toast.makeText(
-            this,
-            text,
-            Toast.LENGTH_SHORT
-        ).show()
+        Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
     }
 
     @Deprecated("Deprecated in Java")
@@ -400,6 +383,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        cancelRetry()
         val ws = socket
         socket = null
         ws?.cancel()

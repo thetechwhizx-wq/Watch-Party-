@@ -1,82 +1,68 @@
-# Watch Party (version 0.1)
+# Watch Party (v0.2)
 
-## How it works
-The server is a conductor: it remembers "playing or paused, at what position, since when".
-Each person plays their own copy of the video. `extension/sync.js` keeps it on the conductor's beat.
-It ignores events that already match the room, which prevents endless play/pause echoes.
+Watch movies, TV shows, YouTube, and streaming sites like Cinejoy together with synchronized play, pause, skip, and speed control.
 
-| File | Job |
+## What's included
+
+| Path | Job |
 |---|---|
-| server/index.js | rooms, chat, playback state |
-| extension/sync.js | sync and drift correction (used by web and extension) |
-| web/index.html | room page, file/link player, chat, reactions |
-| extension/ | finds and controls videos on other sites |
+| `server/index.js` | Node.js + `ws` room server, playback conductor, peer list, and WebRTC signaling relay |
+| `extension/sync.js` | Shared playback sync & drift-correction engine (used by web, extension, and Android) |
+| `web/` | Dark cinema web app (`index.html`, `styles.css`, `app.js`) |
+| `extension/` | Chrome/Edge/Brave Manifest V3 extension for syncing third-party sites (incl. cross-origin embeds like Cinejoy) |
+| `android/` | Android WebView browser app with built-in sync agent and popup blocker |
 
-## 1. Run on your laptop
-Install Node.js 18+, open a terminal in this folder, then:
+## 1. Run locally
 
-    npm install
-    npm start
+Requires Node.js 18+.
 
-Open http://localhost:3000.
-**Test:** open it in two windows, join the same room, load the same MP4 in both.
-Play, pause and skip in one; the other should follow.
+```bash
+npm install
+npm start
+```
 
-## 2. Install the extension
-Open chrome://extensions, turn on Developer mode, click "Load unpacked", choose the `extension` folder.
-**Test:** open a page with a video in two windows. In each, click the extension, enter the server and the same room code, pick the video.
+Open `http://localhost:3000`.
 
-## 3. Put it online (so your friend can join)
-1. Create a GitHub repository and upload this folder (without node_modules).
-2. On render.com choose New > Web Service and select the repository.
-3. Build command `npm install`, start command `npm start`, then deploy.
-4. Share your https://... address. Send your friend the `extension` folder too.
+## 2. Four ways to watch together
 
-Free hosting may sleep when idle, so the first visit can be slow.
-**Test:** join from your laptop and a phone on mobile data.
+1. **Local movie — only ONE person has it downloaded (default):**
+   - Open the **Local Movie** tab, keep *"Stream directly to friends"* checked, and pick your video file (`.mp4`, `.webm`, etc.).
+   - It streams peer-to-peer over WebRTC directly to your friends—no download and no upload wait.
+   - **Two-way control:** your friends get a synced control bar (`Play/Pause`, `-10s / +10s`, seek slider, speed) that controls the host's video for everyone.
+   - Desktop Chrome, Edge, or Firefox is needed to **host** a file stream; friends can **watch** from any browser or phone.
+2. **Local movie — both have the same file:**
+   - Uncheck *"Stream directly to friends"* and both pick the same file for lossless original-quality sync using zero upload bandwidth.
+3. **Share a tab / Cinejoy (no extension needed):**
+   - Open the **Share Tab / Cinejoy** tab and click **Share browser tab or window**.
+   - In Chrome/Edge, select the **Tab** running Cinejoy and check **"Also share tab audio"**.
+4. **Links (YouTube, `.mp4`, `.webm`, `.m3u8` HLS):**
+   - Paste the link into the **Link / YouTube** tab and click **Load for room**.
 
-## Using it
-- Files or direct links: open the site, join, share the invite link, both load the video.
-- Other websites: both open the same page, then use the extension with the same server and room.
-  Keep the site tab for video and the web app tab for chat.
+> Note: Screen/tab sharing requires `https://` (or `http://localhost`). Direct WebRTC P2P works over standard STUN servers; very strict corporate/symmetric NATs may need a TURN relay.
 
-## Common mistakes
-- Using "localhost" as the server when your friend is elsewhere. Use the online address.
-- Loading different cuts of a video. Compare the durations shown in chat.
-- Editing the extension and not pressing Reload in chrome://extensions.
-- After reloading the extension, also refresh the video page.
+## 3. Chrome / Edge / Brave Extension (native Cinejoy sync)
 
-## Not included yet / limitations
-- No accounts, database, watch history, host controls or passwords. Anyone with the room code can join.
-- Phones can play YouTube links, direct video links and local files. They can't control other websites.
-- YouTube sync is less precise than file sync, and ads can disrupt it.
-- Plain JavaScript and `ws`, not Next.js, TypeScript and Socket.IO. No automated tests.
-- Videos in players embedded from another domain may not be listed.
-- DRM sites such as Netflix are unsupported and may show errors if you skip.
-- Ads can disrupt sync. If a site swaps its video or you change page, pick it again.
+1. Go to `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the `extension/` folder.
+2. Open the video page (start playback once so the embedded player loads).
+3. Click the Watch Party Sync icon, paste your room's **Invite link** (from the web app's *Extension Sync* tab), and pick the top video.
+4. A small floating status pill appears on the video with a one-click disconnect button.
 
-## Test on phones (after putting it online)
-Join from two phones. Paste a YouTube link on one: both should load it. Play, pause and skip from each.
-Then lock one phone for 30 seconds and unlock it: it should catch up.
+## 4. Put it online (Render.com)
 
-## Android app (syncs videos on other websites)
-The app is a small browser. It adds `sync.js` to each page you open, and holds the server connection
-itself so the website can't block it.
+1. Push this folder (without `node_modules`) to GitHub.
+2. On Render, create a **New → Web Service** from your repo:
+   - Build command: `npm install`
+   - Start command: `npm start`
+3. Share your `https://...` URL (free tier sleeps when idle, so the first visit takes ~30s to wake).
 
-### Build the APK (no Android Studio needed)
-1. Upload this whole folder to your GitHub repository, including `.github`. It is a hidden folder:
-   if it's missing, use Add file > Create new file, name it `.github/workflows/apk.yml` and paste the contents.
-2. Open the Actions tab, wait for "Build APK", and download `watch-party-apk` at the bottom of the run.
-3. Unzip it, copy `app-debug.apk` to both phones and allow installing from that source.
-   To install a newer build, uninstall the old one first.
+## 5. Android APK (built via GitHub Actions)
 
-### Use and test
-1. Deploy the server first (step 3 above).
-2. On both phones tap Room, enter the same https server address and code.
-3. On one phone open a video page, then tap "Send page to friend".
-4. Wait for "Video found" on both, then test play, pause and skip from each phone.
-5. Test a plain MP4 page first, then the sites you care about.
+`.github/workflows/apk.yml` builds `android/app/build/outputs/apk/debug/app-debug.apk` automatically when `android/**` changes (or manually from the **Actions → Build APK** tab).
 
-### Limits
-No chat box in the app yet. It syncs the largest video on the page. Ads, DRM sites and sites that
-block in-app browsers or logins may not work. A page you visit could send playback commands to your room.
+## Verification
+
+Check syntax and run the automated server + sync engine smoke tests:
+
+```bash
+npm test
+```
