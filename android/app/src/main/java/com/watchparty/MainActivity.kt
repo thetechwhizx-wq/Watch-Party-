@@ -2,8 +2,19 @@ package com.watchparty
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Bundle
 import android.os.Message
+import android.text.InputType
+import android.text.TextUtils
+import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.webkit.*
@@ -13,12 +24,42 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import okhttp3.*
 import org.json.JSONObject
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 class MainActivity : Activity() {
+
+    private data class VideoFrame(
+        val frameId: String,
+        val reply: JavaScriptReplyProxy,
+        var host: String,
+        var seconds: Int,
+        var time: Int,
+        var area: Int,
+        var paused: Boolean,
+        var lastSeen: Long
+    )
+
+    // Colors matching the Watch Party web app
+    private val bgDark = Color.parseColor("#0c0a16")
+    private val surface = Color.parseColor("#151226")
+    private val surface2 = Color.parseColor("#1f1a36")
+    private val borderCol = Color.parseColor("#332c58")
+    private val textMain = Color.parseColor("#f3efff")
+    private val textMuted = Color.parseColor("#a69ec9")
+    private val accent = Color.parseColor("#ffc857")
+    private val accentInk = Color.parseColor("#17132b")
+    private val good = Color.parseColor("#3dd68c")
+    private val warn = Color.parseColor("#f59e0b")
+    private val bad = Color.parseColor("#f87171")
+
     private lateinit var web: WebView
     private lateinit var address: EditText
-    private lateinit var status: TextView
+    private lateinit var statusDot: View
+    private lateinit var statusText: TextView
+    private lateinit var chatBtn: Button
+    private lateinit var roomBtn: Button
+    private lateinit var progressBar: ProgressBar
 
     private val client = OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
@@ -26,133 +67,278 @@ class MainActivity : Activity() {
 
     private var socket: WebSocket? = null
     private var lastState: String? = null
-    private val frames = mutableSetOf<JavaScriptReplyProxy>()
     private var pendingRetry: Runnable? = null
+    private var connected = false
+    private var peerCount = 0
+    private var unreadChat = 0
+    private var clientId = ""
 
-    private var server = ""
+    private val frames = LinkedHashMap<String, VideoFrame>()
+    private var activeFrameId: String? = null
+    private var manualFrameLock = false
+
+    private val chatHistory = ArrayList<String>()
+    private var chatDialog: AlertDialog? = null
+    private var chatLogView: TextView? = null
+
+    private var server = "https://watch-party-pw7h.onrender.com"
     private var room = ""
+    private var displayName = ""
+    private var blockRedirects = true
     private var fullView: View? = null
     private var fullCallback: WebChromeClient.CustomViewCallback? = null
 
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        window.statusBarColor = surface
+        window.navigationBarColor = surface
 
+        val prefs = getPreferences(MODE_PRIVATE)
+        server = prefs.getString("server", "https://watch-party-pw7h.onrender.com") ?: server
+        room = prefs.getString("room", "") ?: ""
+        displayName = prefs.getString("name", android.os.Build.MODEL ?: "Android") ?: "Android"
+        blockRedirects = prefs.getBoolean("blockRedirects", true)
+        clientId = prefs.getString("clientId", null) ?: UUID.randomUUID().toString().also {
+            prefs.edit().putString("clientId", it).apply()
+        }
+
+        // Top address bar
         address = EditText(this).apply {
-            hint = "Website address"
+            hint = "Enter URL (e.g. cinejoy.to)"
+            setHintTextColor(textMuted)
+            setTextColor(textMain)
+            textSize = 14f
             setSingleLine()
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            background = pillBg(surface2, borderCol, 10)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setOnEditorActionListener { _, _, _ ->
+                open(text.toString().trim())
+                true
+            }
         }
 
-        status = TextView(this).apply {
-            text = "Not in a room"
-            setPadding(24, 8, 24, 8)
+        val goBtn = styledButton("Go", accent, accentInk) {
+            open(address.text.toString().trim())
+        }
+        val reloadBtn = styledButton("↻", surface2, textMain) {
+            if (web.url.isNullOrEmpty() || web.url?.startsWith("data:") == true) {
+                showHome()
+            } else {
+                web.reload()
+            }
+        }
+        val homeBtn = styledButton("⌂", surface2, textMain) { showHome() }
+
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(surface)
+            setPadding(dp(8), dp(8), dp(8), dp(6))
+            gravity = Gravity.CENTER_VERTICAL
+            addView(homeBtn, lpWrap(marginEnd = 4))
+            addView(address, LinearLayout.LayoutParams(0, dp(38), 1f))
+            addView(reloadBtn, lpWrap(marginStart = 4))
+            addView(goBtn, lpWrap(marginStart = 4))
         }
 
-        web = WebView(this)
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = View.GONE
+            progressDrawable.setColorFilter(accent, android.graphics.PorterDuff.Mode.SRC_IN)
+        }
 
-        val top = row(
-            address to 1f,
-            button("Go") {
-                open(address.text.toString().trim())
-            } to 0f
-        )
+        // Live sync status bar (tap to pick video / resync / toggle ad-redirect shield)
+        statusDot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(bad)
+            }
+        }
+        statusText = TextView(this).apply {
+            text = "Not in a room — tap Room to join"
+            setTextColor(textMain)
+            textSize = 12f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val statusBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(surface2)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            gravity = Gravity.CENTER_VERTICAL
+            setOnClickListener { showSyncMenu() }
+            addView(statusDot, LinearLayout.LayoutParams(dp(9), dp(9)).apply { marginEnd = dp(8) })
+            addView(statusText, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(TextView(this@MainActivity).apply {
+                text = "Menu ▾"
+                setTextColor(accent)
+                textSize = 11f
+                setTypeface(null, Typeface.BOLD)
+            })
+        }
 
-        val bottom = row(
-            button("Back") {
-                if (web.canGoBack()) web.goBack()
-            } to 1f,
-            button("Room") {
+        // Bottom control bar
+        val backBtn = styledButton("←", surface2, textMain) {
+            if (web.canGoBack()) web.goBack() else showHome()
+        }
+        roomBtn = styledButton("Room", if (room.isEmpty()) accent else surface2, if (room.isEmpty()) accentInk else textMain) {
+            askRoom()
+        }
+        val sendPageBtn = styledButton("Send Page", surface2, textMain) {
+            val curUrl = web.url
+            if (!connected) {
+                toast("Join a room first")
                 askRoom()
-            } to 1f,
-            button("Send page to friend") {
-                val curUrl = web.url ?: return@button
+            } else if (curUrl.isNullOrEmpty() || !curUrl.startsWith("http")) {
+                toast("Open a video page first")
+            } else {
                 send(
                     JSONObject()
                         .put("t", "video")
                         .put("url", curUrl)
+                        .put("meta", JSONObject().put("title", web.title ?: "").put("source", "android"))
                         .toString()
                 )
-            } to 2f
-        )
-
-        setContentView(
-            LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(top)
-                addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
-                addView(status)
-                addView(bottom)
+                toast("Sent page link to friend!")
             }
-        )
+        }
+        val resyncBtn = styledButton("Sync", surface2, accent) {
+            forceResync()
+        }
+        chatBtn = styledButton("Chat", surface2, textMain) {
+            showChatDialog()
+        }
+
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(surface)
+            setPadding(dp(6), dp(6), dp(6), dp(8))
+            gravity = Gravity.CENTER_VERTICAL
+            addView(backBtn, LinearLayout.LayoutParams(dp(42), dp(40)).apply { marginEnd = dp(4) })
+            addView(roomBtn, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(4) })
+            addView(sendPageBtn, LinearLayout.LayoutParams(0, dp(40), 1.3f).apply { marginEnd = dp(4) })
+            addView(resyncBtn, LinearLayout.LayoutParams(0, dp(40), 0.9f).apply { marginEnd = dp(4) })
+            addView(chatBtn, LinearLayout.LayoutParams(0, dp(40), 0.9f))
+        }
+
+        web = WebView(this)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bgDark)
+            fitsSystemWindows = true
+            addView(top)
+            addView(progressBar, LinearLayout.LayoutParams(-1, dp(2)))
+            addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(statusBar)
+            addView(bottom)
+        }
+        setContentView(root)
 
         setupWeb()
-        open("https://www.google.com")
-    }
-
-    private fun button(label: String, action: () -> Unit) =
-        Button(this).apply {
-            text = label
-            setOnClickListener { action() }
+        if (room.isNotEmpty() && server.startsWith("http")) {
+            connect()
         }
-
-    private fun row(vararg items: Pair<View, Float>) =
-        LinearLayout(this).apply {
-            items.forEach { (v, w) ->
-                addView(
-                    v,
-                    LinearLayout.LayoutParams(
-                        if (w > 0) 0 else -2,
-                        -2,
-                        w
-                    )
-                )
-            }
-        }
-
-    private fun open(text: String) {
-        if (text.isEmpty()) return
-        val url = if (text.startsWith("http://") || text.startsWith("https://")) {
-            text
-        } else {
-            "https://$text"
-        }
-        web.loadUrl(url)
+        showHome()
     }
 
     private fun setupWeb() {
-        web.settings.javaScriptEnabled = true
-        web.settings.domStorageEnabled = true
-        web.settings.mediaPlaybackRequiresUserGesture = false
-        // Block ad popup windows opened by streaming sites.
-        web.settings.setSupportMultipleWindows(true)
+        val s = web.settings
+        s.javaScriptEnabled = true
+        s.domStorageEnabled = true
+        s.databaseEnabled = true
+        s.mediaPlaybackRequiresUserGesture = false
+        s.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        s.loadWithOverviewMode = true
+        s.useWideViewPort = true
+        s.builtInZoomControls = true
+        s.displayZoomControls = false
+        s.allowContentAccess = true
+        s.javaScriptCanOpenWindowsAutomatically = false
+        // Block target=_blank popup ad tabs
+        s.setSupportMultipleWindows(true)
+
+        // Strip `; wv` so embedded players (like Cinejoy) don't reject the WebView browser.
+        val defaultUa = s.userAgentString ?: ""
+        val cleanUa = defaultUa
+            .replace("; wv", "")
+            .replace(Regex("Version/\\d+\\.\\d+\\s*"), "")
+        if (cleanUa.isNotBlank()) s.userAgentString = cleanUa
+
+        // Third-party cookies are essential for cross-domain embedded players!
+        val cookies = CookieManager.getInstance()
+        cookies.setAcceptCookie(true)
+        cookies.setAcceptThirdPartyCookies(web, true)
 
         web.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(
-                v: WebView,
-                r: WebResourceRequest
-            ): Boolean {
-                return r.url.scheme !in listOf("http", "https")
+            override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
+                val uri = r.url ?: return true
+                val scheme = uri.scheme?.lowercase() ?: ""
+                if (scheme !in listOf("http", "https")) return true
+
+                // Optional top-frame ad redirect shield when tapping Play on streaming sites
+                if (blockRedirects && r.isForMainFrame && r.isRedirect.not()) {
+                    val curHost = runCatching { Uri.parse(v.url).host?.lowercase() ?: "" }.getOrDefault("")
+                    val destHost = uri.host?.lowercase() ?: ""
+                    if (isLikelyAdDomain(destHost) && destHost != curHost) {
+                        toast("Blocked ad redirect ($destHost)")
+                        return true
+                    }
+                }
+                return false
             }
 
-            override fun onPageStarted(
-                v: WebView,
-                url: String,
-                icon: android.graphics.Bitmap?
-            ) {
-                frames.clear()
-                address.setText(url)
+            override fun onPageStarted(v: WebView, url: String, icon: Bitmap?) {
+                if (!url.startsWith("data:")) {
+                    address.setText(url)
+                } else {
+                    address.setText("")
+                }
+                // Only clear tracked video frames on real top-level http navigations
+                if (url.startsWith("http")) {
+                    frames.clear()
+                    activeFrameId = null
+                    manualFrameLock = false
+                    updateStatusBar()
+                }
+            }
+
+            override fun onPageFinished(v: WebView, url: String) {
+                progressBar.visibility = View.GONE
+                cookies.flush()
             }
         }
 
         web.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                if (newProgress in 1..99) {
+                    progressBar.visibility = View.VISIBLE
+                    progressBar.progress = newProgress
+                } else {
+                    progressBar.visibility = View.GONE
+                }
+            }
+
             override fun onCreateWindow(
                 view: WebView?,
                 isDialog: Boolean,
                 isUserGesture: Boolean,
                 resultMsg: Message?
             ): Boolean {
-                // Swallow popup windows (common ad redirects on streaming sites).
+                toast("Blocked popup ad")
                 return false
+            }
+
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                val req = request ?: return
+                val allowed = req.resources.filter {
+                    it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
+                }.toTypedArray()
+                if (allowed.isNotEmpty()) {
+                    req.grant(allowed)
+                } else {
+                    req.deny()
+                }
             }
 
             override fun onShowCustomView(view: View, cb: CustomViewCallback) {
@@ -175,7 +361,7 @@ class MainActivity : Activity() {
             !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) ||
             !WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
         ) {
-            status.text = "Update Android System WebView to use sync"
+            statusText.text = "Update Android System WebView from Play Store"
             return
         }
 
@@ -188,14 +374,40 @@ class MainActivity : Activity() {
                 ?: return@addWebMessageListener
 
             when (m.optString("t")) {
-                "hello" -> {
-                    frames.add(reply)
-                    lastState?.let { stateJson ->
-                        runCatching { reply.postMessage(stateJson) }
+                "hello" -> handleFrameHello(m, reply)
+                "gone" -> {
+                    val fid = m.optString("frameId")
+                    frames.remove(fid)
+                    if (activeFrameId == fid) {
+                        activeFrameId = null
+                        manualFrameLock = false
+                        chooseBestFrame()
                     }
-                    toast("Video found: ${m.optInt("seconds")} seconds")
+                    updateStatusBar()
                 }
-                "ctl", "ping" -> send(m.toString())
+                "blocked" -> {
+                    if (m.optString("frameId") == activeFrameId) {
+                        toast("Tap play on the video to join sync")
+                    }
+                }
+                "ping" -> {
+                    if (m.optString("frameId") == activeFrameId || activeFrameId == null) {
+                        send(JSONObject().put("t", "ping").put("c", m.optLong("c")).toString())
+                    }
+                }
+                "ctl" -> {
+                    if (m.optString("frameId") == activeFrameId) {
+                        send(
+                            JSONObject()
+                                .put("t", "ctl")
+                                .put("playing", m.optBoolean("playing"))
+                                .put("time", m.optDouble("time", 0.0))
+                                .put("rate", m.optDouble("rate", 1.0))
+                                .put("at", m.optLong("at", System.currentTimeMillis()))
+                                .toString()
+                        )
+                    }
+                }
             }
         }
 
@@ -211,43 +423,359 @@ class MainActivity : Activity() {
         )
     }
 
-    private fun askRoom() {
-        val prefs = getPreferences(MODE_PRIVATE)
+    private fun handleFrameHello(m: JSONObject, reply: JavaScriptReplyProxy) {
+        val fid = m.optString("frameId")
+        if (fid.isEmpty()) return
+        val now = System.currentTimeMillis()
 
-        val s = EditText(this).apply {
-            hint = "Server (https://...)"
-            setText(prefs.getString("server", "https://watch-party-pw7h.onrender.com"))
+        val existing = frames[fid]
+        val wasNew = existing == null
+        val vf = VideoFrame(
+            frameId = fid,
+            reply = reply,
+            host = m.optString("host", "embed"),
+            seconds = m.optInt("seconds", 0),
+            time = m.optInt("time", 0),
+            area = m.optInt("area", 0),
+            paused = m.optBoolean("paused", true),
+            lastSeen = now
+        )
+        frames[fid] = vf
+
+        // Drop stale frames silent for >12s
+        val it = frames.entries.iterator()
+        while (it.hasNext()) {
+            val e = it.next()
+            if (e.key != fid && now - e.value.lastSeen > 12000) {
+                if (activeFrameId == e.key) {
+                    activeFrameId = null
+                    manualFrameLock = false
+                }
+                it.remove()
+            }
         }
 
-        val r = EditText(this).apply {
-            hint = "Room code"
-            setText(prefs.getString("room", ""))
+        val prevActive = activeFrameId
+        if (!manualFrameLock) chooseBestFrame()
+
+        if (activeFrameId == fid && (wasNew || prevActive != fid)) {
+            sendToFrame(reply, JSONObject().put("t", "active").put("frameId", fid).toString())
+            lastState?.let { sendToFrame(reply, it) }
+            if (vf.seconds > 60) {
+                toast("Synced movie (${fmtDur(vf.seconds)}) on ${vf.host}")
+            }
+        }
+        updateStatusBar()
+    }
+
+    private fun chooseBestFrame() {
+        val best = frames.values.maxWithOrNull(
+            compareBy<VideoFrame>(
+                { if (it.seconds > 60) 1 else 0 },
+                { it.seconds },
+                { it.area }
+            )
+        )
+        val nextId = best?.frameId
+        if (nextId != activeFrameId) {
+            activeFrameId = nextId
+            broadcastActiveFrame()
+        }
+    }
+
+    private fun broadcastActiveFrame() {
+        val active = activeFrameId ?: return
+        val msg = JSONObject().put("t", "active").put("frameId", active).toString()
+        val it = frames.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            val ok = sendToFrame(entry.value.reply, msg)
+            if (!ok) it.remove()
+        }
+        lastState?.let { st -> frames[active]?.let { sendToFrame(it.reply, st) } }
+    }
+
+    private fun sendToFrame(proxy: JavaScriptReplyProxy, text: String): Boolean {
+        return try {
+            proxy.postMessage(text)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun forceResync() {
+        val id = activeFrameId
+        val vf = id?.let { frames[it] }
+        if (vf == null) {
+            toast("No video detected yet — start playing the movie first")
+            return
+        }
+        broadcastActiveFrame()
+        sendToFrame(vf.reply, JSONObject().put("t", "resync").toString())
+        lastState?.let { sendToFrame(vf.reply, it) }
+        toast("Resynced with room!")
+    }
+
+    private fun showSyncMenu() {
+        val items = mutableListOf<String>()
+        val actions = mutableListOf<() -> Unit>()
+
+        items.add("Join / change room")
+        actions.add { askRoom() }
+
+        items.add("Force resync video now")
+        actions.add { forceResync() }
+
+        items.add("Copy invite link")
+        actions.add {
+            if (room.isEmpty()) toast("Join a room first")
+            else {
+                val invite = "${server.removeSuffix("/")}/?room=${Uri.encode(room)}"
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("Watch Party Invite", invite))
+                toast("Invite link copied!")
+            }
         }
 
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(s)
-            addView(r)
+        items.add("Ad-redirect shield: ${if (blockRedirects) "ON" else "OFF"}")
+        actions.add {
+            blockRedirects = !blockRedirects
+            getPreferences(MODE_PRIVATE).edit().putBoolean("blockRedirects", blockRedirects).apply()
+            toast("Ad-redirect shield ${if (blockRedirects) "enabled" else "disabled"}")
+        }
+
+        items.add("Open Watch Party web app (Local MP4 / YouTube)")
+        actions.add {
+            val url = if (room.isNotEmpty()) {
+                "${server.removeSuffix("/")}/?room=${Uri.encode(room)}"
+            } else {
+                server
+            }
+            open(url)
+        }
+
+        if (frames.isNotEmpty()) {
+            frames.values.forEach { vf ->
+                val mark = if (vf.frameId == activeFrameId) "✓ " else "   "
+                items.add("${mark}Use video: ${vf.host} (${fmtDur(vf.seconds)})")
+                actions.add {
+                    activeFrameId = vf.frameId
+                    manualFrameLock = true
+                    broadcastActiveFrame()
+                    toast("Switched sync to ${vf.host}")
+                    updateStatusBar()
+                }
+            }
         }
 
         AlertDialog.Builder(this)
-            .setTitle("Join a room")
+            .setTitle(if (room.isNotEmpty()) "Room: $room" else "Watch Party Menu")
+            .setItems(items.toTypedArray()) { _, which -> actions[which]() }
+            .show()
+    }
+
+    private fun updateStatusBar() {
+        val active = activeFrameId?.let { frames[it] }
+        val dotColor = when {
+            !connected -> bad
+            active != null -> good
+            else -> warn
+        }
+        (statusDot.background as? GradientDrawable)?.setColor(dotColor)
+
+        statusText.text = when {
+            room.isEmpty() -> "Not in a room — tap Room to start"
+            !connected -> "Connecting to $room…"
+            active != null -> "Synced • ${active.host} (${fmtDur(active.seconds)}) • $peerCount online"
+            else -> "Room $room ($peerCount online) • Press play on a video"
+        }
+
+        chatBtn.text = if (unreadChat > 0) "Chat ($unreadChat)" else "Chat"
+        roomBtn.text = if (room.isNotEmpty()) room.take(7) else "Room"
+    }
+
+    private fun showHome() {
+        val roomLabel = TextUtils.htmlEncode(if (room.isNotEmpty()) room else "Not joined yet")
+        val roomStateColor = if (connected) "#3dd68c" else "#f59e0b"
+        val webUrl = TextUtils.htmlEncode(
+            if (room.isNotEmpty()) {
+                "${server.removeSuffix("/")}/?room=${Uri.encode(room)}"
+            } else {
+                server
+            }
+        )
+        val html = """
+            <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+            <style>
+              body{margin:0;padding:20px 16px;font:15px/1.45 system-ui,sans-serif;background:#0c0a16;color:#f3efff}
+              h1{margin:0 0 6px;font-size:22px}.dot{display:inline-block;width:10px;height:10px;border-radius:99px;background:#ffc857;margin-right:8px}
+              .sub{color:#a69ec9;margin:0 0 18px;font-size:13px}
+              .card{background:#151226;border:1px solid #332c58;border-radius:14px;padding:14px;margin-bottom:12px}
+              .step{display:flex;gap:10px;margin:8px 0;font-size:14px}.num{flex:none;width:22px;height:22px;border-radius:99px;background:#ffc857;color:#17132b;font-weight:700;text-align:center;line-height:22px;font-size:12px}
+              .pill{display:inline-block;padding:3px 9px;border-radius:99px;background:#1f1a36;color:$roomStateColor;font-size:12px;font-weight:700;margin-left:6px}
+              .btn{display:block;width:100%;box-sizing:border-box;text-align:center;text-decoration:none;background:#ffc857;color:#17132b;font-weight:700;padding:12px;border-radius:10px;margin-top:8px}
+              .btn.sec{background:#1f1a36;color:#f3efff;border:1px solid #332c58}
+              .tip{font-size:12px;color:#a69ec9;margin:8px 0 0}
+            </style></head><body>
+              <h1><span class="dot"></span>Watch Party</h1>
+              <p class="sub">Status: <span class="pill">$roomLabel</span></p>
+              <div class="card">
+                <strong>How to watch Cinejoy together:</strong>
+                <div class="step"><span class="num">1</span><span>Tap <b>Room</b> below on both phones and enter the <b>same room code</b> (or paste the invite link).</span></div>
+                <div class="step"><span class="num">2</span><span>Open Cinejoy (or any streaming site) and pick your movie.</span></div>
+                <div class="step"><span class="num">3</span><span>Tap <b>Send Page</b> so your friend's app opens the exact same page.</span></div>
+                <div class="step"><span class="num">4</span><span>Press <b>Play</b> once on the video. Wait for the status bar to turn <b>green ("Synced")</b>—now pause &amp; skip stay synced for both!</span></div>
+                <p class="tip">If an ad video gets picked instead of the movie, tap the status bar → <b>Use video</b> to switch frames.</p>
+              </div>
+              <div class="card">
+                <strong>Quick open</strong>
+                <a class="btn" href="https://cinejoy.to">Open Cinejoy</a>
+                <a class="btn sec" href="$webUrl">Open Web App (Local MP4 / YouTube)</a>
+              </div>
+            </body></html>
+        """.trimIndent()
+        web.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
+    }
+
+    private fun open(text: String) {
+        if (text.isEmpty()) return
+        val url = if (text.startsWith("http://") || text.startsWith("https://")) {
+            text
+        } else {
+            "https://$text"
+        }
+        web.loadUrl(url)
+    }
+
+    private fun askRoom() {
+        val prefs = getPreferences(MODE_PRIVATE)
+
+        val inviteInput = EditText(this).apply {
+            hint = "Optional: paste full invite link"
+            setSingleLine()
+        }
+        val nameInput = EditText(this).apply {
+            hint = "Your name"
+            setSingleLine()
+            setText(displayName)
+        }
+        val serverInput = EditText(this).apply {
+            hint = "Server (https://...)"
+            setSingleLine()
+            setText(server)
+        }
+        val roomInput = EditText(this).apply {
+            hint = "Room code (e.g. movie1)"
+            setSingleLine()
+            setText(room)
+        }
+
+        // Auto-parse invite link if user pastes one into the top box
+        inviteInput.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                val raw = s?.toString()?.trim() ?: return
+                runCatching {
+                    val u = Uri.parse(raw)
+                    if (u.scheme == "http" || u.scheme == "https") {
+                        val origin = "${u.scheme}://${u.authority}"
+                        serverInput.setText(origin)
+                        u.getQueryParameter("room")?.let { if (it.isNotEmpty()) roomInput.setText(it) }
+                    }
+                }
+            }
+        })
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+            addView(inviteInput)
+            addView(nameInput)
+            addView(serverInput)
+            addView(roomInput)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Join Watch Party Room")
             .setView(box)
             .setPositiveButton("Join") { _, _ ->
-                server = s.text.toString().trim()
-                room = r.text.toString().trim()
+                server = serverInput.text.toString().trim().removeSuffix("/")
+                room = roomInput.text.toString().trim()
+                displayName = nameInput.text.toString().trim().ifEmpty { "Android" }
 
                 prefs.edit()
                     .putString("server", server)
                     .putString("room", room)
+                    .putString("name", displayName)
                     .apply()
 
                 cancelRetry()
                 lastState = null
+                connected = false
                 socket?.cancel()
                 socket = null
-
+                updateStatusBar()
                 connect()
+                if (web.url?.startsWith("data:") == true) showHome()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showChatDialog() {
+        unreadChat = 0
+        updateStatusBar()
+
+        val logView = TextView(this).apply {
+            text = if (chatHistory.isEmpty()) "No messages yet." else chatHistory.joinToString("\n")
+            textSize = 14f
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        chatLogView = logView
+
+        val scroll = ScrollView(this).apply {
+            addView(logView)
+        }
+        val input = EditText(this).apply {
+            hint = "Write a message…"
+            setSingleLine()
+        }
+        val sendBtn = styledButton("Send", accent, accentInk) {
+            val txt = input.text.toString().trim()
+            if (txt.isNotEmpty()) {
+                if (!connected) toast("Not connected to a room")
+                else {
+                    send(JSONObject().put("t", "chat").put("text", txt).toString())
+                    input.setText("")
+                }
+            }
+        }
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            addView(input, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(sendBtn, lpWrap(marginStart = 6))
+        }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(scroll, LinearLayout.LayoutParams(-1, dp(240)))
+            addView(inputRow)
+        }
+
+        chatDialog = AlertDialog.Builder(this)
+            .setTitle(if (room.isNotEmpty()) "Chat • $room" else "Chat")
+            .setView(container)
+            .setPositiveButton("Close") { _, _ ->
+                chatDialog = null
+                chatLogView = null
+            }
+            .setOnDismissListener {
+                chatDialog = null
+                chatLogView = null
             }
             .show()
     }
@@ -259,48 +787,60 @@ class MainActivity : Activity() {
 
     private fun connect() {
         cancelRetry()
-        if (room.isEmpty() || (!server.startsWith("https://") && !server.startsWith("wss://"))) {
-            status.text = "Enter a valid https:// server and room code"
+        if (room.isEmpty() || (!server.startsWith("https://") && !server.startsWith("http://") && !server.startsWith("wss://") && !server.startsWith("ws://"))) {
+            updateStatusBar()
             return
         }
 
         val wsServer = server
             .replaceFirst("https://", "wss://")
+            .replaceFirst("http://", "ws://")
             .removeSuffix("/")
 
         val request = runCatching {
             Request.Builder().url(wsServer).build()
         }.getOrNull() ?: run {
-            status.text = "Invalid server address"
+            toast("Invalid server URL")
             return
         }
 
-        status.text = "Connecting…"
+        statusText.text = "Connecting to $room…"
 
         socket = client.newWebSocket(
             request,
             object : WebSocketListener() {
                 override fun onOpen(ws: WebSocket, response: Response) = ui(ws) {
-                    status.text = "In room $room"
+                    connected = true
                     send(
                         JSONObject()
                             .put("t", "join")
                             .put("room", room)
-                            .put("name", android.os.Build.MODEL)
+                            .put("name", displayName)
                             .put("kind", "android")
+                            .put("clientId", clientId)
                             .toString()
                     )
-                    toFrames("{\"t\":\"open\"}")
+                    broadcastActiveFrame()
+                    activeFrameId?.let { id ->
+                        frames[id]?.let { sendToFrame(it.reply, "{\"t\":\"open\"}") }
+                    }
+                    updateStatusBar()
+                    if (web.url?.startsWith("data:") == true) showHome()
                 }
 
                 override fun onMessage(ws: WebSocket, text: String) = ui(ws) {
                     receive(text)
                 }
 
-                override fun onClosed(ws: WebSocket, code: Int, reason: String) = retry(ws)
+                override fun onClosed(ws: WebSocket, code: Int, reason: String) = ui(ws) {
+                    connected = false
+                    updateStatusBar()
+                    retry(ws)
+                }
 
                 override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) = ui(ws) {
-                    status.text = "Connection failed: ${t.message ?: "Unknown error"}"
+                    connected = false
+                    statusText.text = "Reconnecting… (${t.message ?: "offline"})"
                     retry(ws)
                 }
             }
@@ -311,29 +851,82 @@ class MainActivity : Activity() {
         val m = runCatching { JSONObject(text) }.getOrNull() ?: return
 
         when (m.optString("t")) {
-            "chat" -> toast("${m.optString("name")} ${m.optString("text")}")
+            "welcome" -> {
+                m.optJSONArray("peers")?.let { peerCount = it.length() }
+                m.optJSONObject("state")?.let {
+                    val stateJson = it.toString()
+                    lastState = stateJson
+                    forwardToActive(stateJson)
+                }
+                updateStatusBar()
+            }
+
+            "peers" -> {
+                m.optJSONArray("peers")?.let { peerCount = it.length() }
+                updateStatusBar()
+            }
+
+            "chat" -> {
+                val sender = m.optString("name", "")
+                val body = m.optString("text", "")
+                val line = if (sender == "•") body else "$sender: $body"
+                chatHistory.add(line)
+                if (chatHistory.size > 100) chatHistory.removeAt(0)
+                if (chatDialog?.isShowing == true) {
+                    chatLogView?.text = chatHistory.joinToString("\n")
+                } else {
+                    unreadChat++
+                    if (sender != "•") toast(line)
+                }
+                updateStatusBar()
+            }
 
             "video" -> {
                 lastState = null
                 val url = m.optString("url")
-                if (url.isNotEmpty() && url != web.url) open(url)
+                if (url.isNotEmpty() && url != web.url) {
+                    toast("Friend shared a page — opening…")
+                    open(url)
+                }
             }
 
             "state" -> {
                 lastState = text
-                toFrames(text)
+                forwardToActive(text)
             }
 
-            "pong" -> toFrames(text)
-
-            "welcome" -> {
-                m.optJSONObject("state")?.let {
-                    val stateJson = it.toString()
-                    lastState = stateJson
-                    toFrames(stateJson)
-                }
-            }
+            "pong" -> forwardToActive(text)
         }
+    }
+
+    private fun forwardToActive(text: String) {
+        val id = activeFrameId ?: return
+        val vf = frames[id] ?: return
+        if (!sendToFrame(vf.reply, text)) {
+            frames.remove(id)
+            activeFrameId = null
+            chooseBestFrame()
+            updateStatusBar()
+        }
+    }
+
+    private fun isLikelyAdDomain(host: String): Boolean {
+        val patterns = listOf(
+            "popads", "popcash", "propeller", "adsterra", "doubleclick",
+            "onclick", "syndication", "exoclick", "juicyads", "trafficjunky",
+            "highperformanceformat", "profitableratecpm", "redirect", "bet365",
+            "1xbet", "betway", "casino", "admaven", "hilltopads", "monetag"
+        )
+        return patterns.any { host.contains(it) }
+    }
+
+    private fun fmtDur(sec: Int): String {
+        if (sec <= 0) return "live/loading"
+        val h = sec / 3600
+        val m = (sec % 3600) / 60
+        val s = sec % 60
+        return if (h > 0) String.format("%d:%02d:%02d", h, m, s)
+        else String.format("%d:%02d", m, s)
     }
 
     private fun ui(ws: WebSocket, block: () -> Unit) {
@@ -342,8 +935,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun retry(ws: WebSocket) = ui(ws) {
-        status.text = "Reconnecting…"
+    private fun retry(ws: WebSocket) {
         cancelRetry()
         val task = Runnable {
             if (ws === socket) connect()
@@ -356,22 +948,44 @@ class MainActivity : Activity() {
         socket?.send(text)
     }
 
-    private fun toFrames(text: String) {
-        val it = frames.iterator()
-        while (it.hasNext()) {
-            val proxy = it.next()
-            try {
-                proxy.postMessage(text)
-            } catch (_: Exception) {
-                // Prune stale reply proxies from navigated or destroyed iframes.
-                it.remove()
-            }
-        }
-    }
-
     private fun toast(text: String) {
         Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
     }
+
+    private fun styledButton(label: String, bg: Int, fg: Int, onClick: () -> Unit): Button {
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            setTextColor(fg)
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = dp(38)
+            minimumHeight = dp(38)
+            setPadding(dp(10), 0, dp(10), 0)
+            background = pillBg(bg, if (bg == surface2) borderCol else bg, 10)
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun pillBg(fill: Int, stroke: Int, radiusDp: Int): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(fill)
+            setStroke(dp(1), stroke)
+        }
+    }
+
+    private fun lpWrap(marginStart: Int = 0, marginEnd: Int = 0): LinearLayout.LayoutParams {
+        return LinearLayout.LayoutParams(-2, dp(38)).apply {
+            this.marginStart = dp(marginStart)
+            this.marginEnd = dp(marginEnd)
+        }
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
@@ -384,6 +998,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         cancelRetry()
+        chatDialog?.dismiss()
         val ws = socket
         socket = null
         ws?.cancel()
