@@ -493,7 +493,7 @@
     return m ? m[1] : null;
   }
 
-  function openSharedUrl(url) {
+  function openSharedUrl(url, meta = null) {
     if (!url) return;
     if (url === sharedUrl && mode === 'link') return;
     sharedUrl = url;
@@ -502,6 +502,12 @@
     const ytId = extractYouTubeId(url);
     if (ytId) {
       playYouTube(ytId);
+      return;
+    }
+
+    const isDirect = /\.(mp4|webm|mov|m4v|ogv|m3u8)(\?|$|#)/i.test(url);
+    if (!isDirect && meta?.source === 'android') {
+      addLog(`Friend shared a site page (${meta.title || url}). Open it inside the Watch Party Android APK or Chrome extension to sync playback.`, null, true);
       return;
     }
 
@@ -1007,7 +1013,7 @@
               send({ t: 'stream-request' });
             }
           } else if (m.video) {
-            openSharedUrl(m.video);
+            openSharedUrl(m.video, m.videoMeta);
           }
           if (m.state) sync?.receive(m.state);
           break;
@@ -1025,7 +1031,7 @@
         case 'video':
           activeStream = null;
           if (m.by && m.from !== myId) addLog(`${m.by} loaded a video link`, null, true);
-          openSharedUrl(m.url);
+          openSharedUrl(m.url, m.meta);
           break;
 
         case 'video-clear':

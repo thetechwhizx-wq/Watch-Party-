@@ -17,6 +17,7 @@ import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.webkit.*
 import android.widget.*
 import androidx.webkit.JavaScriptReplyProxy
@@ -84,6 +85,7 @@ class MainActivity : Activity() {
     private var server = "https://watch-party-pw7h.onrender.com"
     private var room = ""
     private var displayName = ""
+    private var favoriteUrl = ""
     private var blockRedirects = true
     private var fullView: View? = null
     private var fullCallback: WebChromeClient.CustomViewCallback? = null
@@ -98,24 +100,30 @@ class MainActivity : Activity() {
         server = prefs.getString("server", "https://watch-party-pw7h.onrender.com") ?: server
         room = prefs.getString("room", "") ?: ""
         displayName = prefs.getString("name", android.os.Build.MODEL ?: "Android") ?: "Android"
+        favoriteUrl = prefs.getString("favoriteUrl", "") ?: ""
         blockRedirects = prefs.getBoolean("blockRedirects", true)
         clientId = prefs.getString("clientId", null) ?: UUID.randomUUID().toString().also {
             prefs.edit().putString("clientId", it).apply()
         }
 
-        // Top address bar
+        // Top address / search bar
         address = EditText(this).apply {
-            hint = "Enter URL (e.g. cinejoy.to)"
+            hint = "Search Google or enter URL"
             setHintTextColor(textMuted)
             setTextColor(textMain)
             textSize = 14f
             setSingleLine()
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = EditorInfo.IME_ACTION_GO
             background = pillBg(surface2, borderCol, 10)
             setPadding(dp(12), dp(8), dp(12), dp(8))
-            setOnEditorActionListener { _, _, _ ->
-                open(text.toString().trim())
-                true
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE || actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_NULL) {
+                    open(text.toString().trim())
+                    true
+                } else {
+                    false
+                }
             }
         }
 
@@ -187,20 +195,35 @@ class MainActivity : Activity() {
         }
         val sendPageBtn = styledButton("Send Page", surface2, textMain) {
             val curUrl = web.url
-            if (!connected) {
+            if (room.isEmpty()) {
                 toast("Join a room first")
                 askRoom()
+            } else if (!connected) {
+                toast("Not connected yet — wait for room to connect")
             } else if (curUrl.isNullOrEmpty() || !curUrl.startsWith("http")) {
-                toast("Open a video page first")
+                toast("Open a website or video page first")
             } else {
-                send(
+                val title = web.title?.take(80)?.ifBlank { curUrl } ?: curUrl
+                val ok = send(
                     JSONObject()
                         .put("t", "video")
                         .put("url", curUrl)
-                        .put("meta", JSONObject().put("title", web.title ?: "").put("source", "android"))
+                        .put("meta", JSONObject().put("title", title).put("source", "android"))
                         .toString()
                 )
-                toast("Sent page link to friend!")
+                if (ok) {
+                    appendChat("• You sent page: $title")
+                    send(
+                        JSONObject()
+                            .put("t", "chat")
+                            .put("text", "shared page: $title")
+                            .toString()
+                    )
+                    toast("Sent page to friend!")
+                } else {
+                    toast("Send failed — reconnecting…")
+                    connect()
+                }
             }
         }
         val resyncBtn = styledButton("Sync", surface2, accent) {
@@ -306,6 +329,19 @@ class MainActivity : Activity() {
             override fun onPageFinished(v: WebView, url: String) {
                 progressBar.visibility = View.GONE
                 cookies.flush()
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                if (request?.isForMainFrame != true) return
+                val failedUrl = request.url?.toString() ?: ""
+                val host = request.url?.host ?: failedUrl
+                val desc = error?.description?.toString() ?: "Connection error"
+                progressBar.visibility = View.GONE
+                showLoadError(failedUrl, host, desc)
             }
         }
 
@@ -538,6 +574,18 @@ class MainActivity : Activity() {
             }
         }
 
+        items.add("Save current page as Favorite")
+        actions.add {
+            val cur = web.url ?: ""
+            if (!cur.startsWith("http")) {
+                toast("Open a working website first")
+            } else {
+                favoriteUrl = cur
+                getPreferences(MODE_PRIVATE).edit().putString("favoriteUrl", favoriteUrl).apply()
+                toast("Saved as Favorite!")
+            }
+        }
+
         items.add("Ad-redirect shield: ${if (blockRedirects) "ON" else "OFF"}")
         actions.add {
             blockRedirects = !blockRedirects
@@ -595,6 +643,36 @@ class MainActivity : Activity() {
         roomBtn.text = if (room.isNotEmpty()) room.take(7) else "Room"
     }
 
+    private fun showLoadError(failedUrl: String, host: String, desc: String) {
+        val safeHost = TextUtils.htmlEncode(host)
+        val safeDesc = TextUtils.htmlEncode(desc)
+        val safeUrl = TextUtils.htmlEncode(failedUrl)
+        val searchUrl = TextUtils.htmlEncode("https://www.google.com/search?q=${Uri.encode(host.replace(".", " "))}")
+        val html = """
+            <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+            <style>
+              body{margin:0;padding:24px 16px;font:15px/1.5 system-ui,sans-serif;background:#0c0a16;color:#f3efff}
+              .card{background:#151226;border:1px solid #332c58;border-radius:14px;padding:16px}
+              h2{margin:0 0 8px;font-size:19px;color:#f87171}
+              p{margin:8px 0;color:#a69ec9;font-size:14px}
+              code{color:#ffc857;word-break:break-all}
+              .btn{display:block;width:100%;box-sizing:border-box;text-align:center;text-decoration:none;background:#ffc857;color:#17132b;font-weight:700;padding:12px;border-radius:10px;margin-top:10px}
+              .btn.sec{background:#1f1a36;color:#f3efff;border:1px solid #332c58}
+            </style></head><body>
+              <div class="card">
+                <h2>Could not reach $safeHost</h2>
+                <p>Error: <code>$safeDesc</code></p>
+                <p>If this is <b>ERR_NAME_NOT_RESOLVED</b>:</p>
+                <p>1. The site's domain may have changed — search for the current URL below.<br>
+                   2. Your mobile ISP may be blocking the domain — try Android Settings → Network &amp; Internet → <b>Private DNS</b> → <code>dns.google</code> or <code>one.one.one.one</code>.</p>
+                <a class="btn" href="$searchUrl">Search on Google</a>
+                <a class="btn sec" href="$safeUrl">Retry</a>
+              </div>
+            </body></html>
+        """.trimIndent()
+        web.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
+    }
+
     private fun showHome() {
         val roomLabel = TextUtils.htmlEncode(if (room.isNotEmpty()) room else "Not joined yet")
         val roomStateColor = if (connected) "#3dd68c" else "#f59e0b"
@@ -605,6 +683,13 @@ class MainActivity : Activity() {
                 server
             }
         )
+        val favButton = if (favoriteUrl.startsWith("http")) {
+            val safeFav = TextUtils.htmlEncode(favoriteUrl)
+            val favLabel = TextUtils.htmlEncode(runCatching { Uri.parse(favoriteUrl).host ?: "Favorite" }.getOrDefault("Favorite"))
+            """<a class="btn" href="$safeFav">Open Favorite ($favLabel)</a>"""
+        } else {
+            ""
+        }
         val html = """
             <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
             <style>
@@ -621,17 +706,20 @@ class MainActivity : Activity() {
               <h1><span class="dot"></span>Watch Party</h1>
               <p class="sub">Status: <span class="pill">$roomLabel</span></p>
               <div class="card">
-                <strong>How to watch Cinejoy together:</strong>
-                <div class="step"><span class="num">1</span><span>Tap <b>Room</b> below on both phones and enter the <b>same room code</b> (or paste the invite link).</span></div>
-                <div class="step"><span class="num">2</span><span>Open Cinejoy (or any streaming site) and pick your movie.</span></div>
-                <div class="step"><span class="num">3</span><span>Tap <b>Send Page</b> so your friend's app opens the exact same page.</span></div>
-                <div class="step"><span class="num">4</span><span>Press <b>Play</b> once on the video. Wait for the status bar to turn <b>green ("Synced")</b>—now pause &amp; skip stay synced for both!</span></div>
-                <p class="tip">If an ad video gets picked instead of the movie, tap the status bar → <b>Use video</b> to switch frames.</p>
+                <strong>Quick open</strong>
+                $favButton
+                <a class="btn${if (favButton.isNotEmpty()) " sec" else ""}" href="https://www.google.com/search?q=cinejoy">Search Cinejoy on Google</a>
+                <a class="btn sec" href="https://www.google.com">Open Google Search</a>
+                <a class="btn sec" href="$webUrl">Open Web App (Local MP4 / YouTube)</a>
+                <p class="tip">Once you open your working streaming site, tap the status bar → <b>Save current page as Favorite</b> for one-tap access next time.</p>
               </div>
               <div class="card">
-                <strong>Quick open</strong>
-                <a class="btn" href="https://cinejoy.to">Open Cinejoy</a>
-                <a class="btn sec" href="$webUrl">Open Web App (Local MP4 / YouTube)</a>
+                <strong>How to watch together:</strong>
+                <div class="step"><span class="num">1</span><span>Tap <b>Room</b> below on both phones and enter the <b>same room code</b> (or paste the invite link).</span></div>
+                <div class="step"><span class="num">2</span><span>Search or type the working movie site URL in the top bar.</span></div>
+                <div class="step"><span class="num">3</span><span>Tap <b>Send Page</b> so your friend's app opens the exact same page.</span></div>
+                <div class="step"><span class="num">4</span><span>Press <b>Play</b> once on the video. Wait for the status bar to turn <b>green ("Synced")</b>.</span></div>
+                <p class="tip">If an ad video gets picked instead of the movie, tap the status bar → <b>Use video</b> to switch frames.</p>
               </div>
             </body></html>
         """.trimIndent()
@@ -639,11 +727,15 @@ class MainActivity : Activity() {
     }
 
     private fun open(text: String) {
-        if (text.isEmpty()) return
-        val url = if (text.startsWith("http://") || text.startsWith("https://")) {
-            text
-        } else {
-            "https://$text"
+        val raw = text.trim()
+        if (raw.isEmpty()) return
+
+        val url = when {
+            raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true) -> raw
+            // Looks like a domain/path (no spaces and has a dot, e.g. cinejoy.lol/movie/123)
+            !raw.contains(' ') && raw.contains('.') && !raw.startsWith(".") -> "https://$raw"
+            // Otherwise treat it as a Google search query!
+            else -> "https://www.google.com/search?q=${Uri.encode(raw)}"
         }
         web.loadUrl(url)
     }
@@ -870,11 +962,8 @@ class MainActivity : Activity() {
                 val sender = m.optString("name", "")
                 val body = m.optString("text", "")
                 val line = if (sender == "•") body else "$sender: $body"
-                chatHistory.add(line)
-                if (chatHistory.size > 100) chatHistory.removeAt(0)
-                if (chatDialog?.isShowing == true) {
-                    chatLogView?.text = chatHistory.joinToString("\n")
-                } else {
+                appendChat(line)
+                if (chatDialog?.isShowing != true) {
                     unreadChat++
                     if (sender != "•") toast(line)
                 }
@@ -884,9 +973,15 @@ class MainActivity : Activity() {
             "video" -> {
                 lastState = null
                 val url = m.optString("url")
-                if (url.isNotEmpty() && url != web.url) {
-                    toast("Friend shared a page — opening…")
-                    open(url)
+                val metaTitle = m.optJSONObject("meta")?.optString("title")?.takeIf { it.isNotBlank() } ?: url
+                if (url.isNotEmpty()) {
+                    appendChat("• Shared page: $metaTitle")
+                    if (url != web.url) {
+                        toast("Opening shared page…")
+                        open(url)
+                    } else {
+                        toast("Already on that page")
+                    }
                 }
             }
 
@@ -944,8 +1039,16 @@ class MainActivity : Activity() {
         web.postDelayed(task, 3000)
     }
 
-    private fun send(text: String) {
-        socket?.send(text)
+    private fun appendChat(line: String) {
+        chatHistory.add(line)
+        if (chatHistory.size > 100) chatHistory.removeAt(0)
+        if (chatDialog?.isShowing == true) {
+            chatLogView?.text = chatHistory.joinToString("\n")
+        }
+    }
+
+    private fun send(text: String): Boolean {
+        return socket?.send(text) == true
     }
 
     private fun toast(text: String) {
