@@ -19,6 +19,7 @@ function makeSync(send, onBlocked, options = {}) {
   let suppressRateUntil = 0;
   let suppressPlayUntil = 0;
   let suppressPauseUntil = 0;
+  let lastPlayAttemptAt = 0;
   let driftRateActive = false;
 
   const DRIFT_HARD_PLAYING = Number.isFinite(options.hardDrift) ? options.hardDrift : 0.65;
@@ -82,7 +83,8 @@ function makeSync(send, onBlocked, options = {}) {
 
   function play() {
     if (!v) return;
-    suppressPlayUntil = Date.now() + 900;
+    lastPlayAttemptAt = Date.now();
+    suppressPlayUntil = lastPlayAttemptAt + 1200;
     const res = v.play?.();
     if (res && typeof res.then === 'function') {
       res
@@ -159,6 +161,12 @@ function makeSync(send, onBlocked, options = {}) {
       return;
     }
     if (e.type === 'pause' && ts < suppressPauseUntil && !state?.playing) {
+      return;
+    }
+
+    // Mobile browsers & YouTube embeds may emit a pause right after a programmatic play() fails/stalls.
+    // Never echo that back as a user pause to the rest of the room.
+    if (e.type === 'pause' && (blocked || (ts - lastPlayAttemptAt < 3000 && state?.playing))) {
       return;
     }
 

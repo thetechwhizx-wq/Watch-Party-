@@ -67,7 +67,7 @@ function getOrCreateRoom(code) {
   if (!room) {
     room = {
       code,
-      peers: new Map(), // peerId -> { id, ws, name, kind }
+      peers: new Map(), // peerId -> { id, clientId, ws, name, kind }
       state: null,
       video: null,
       videoMeta: null,
@@ -77,6 +77,36 @@ function getOrCreateRoom(code) {
     rooms.set(code, room);
   }
   return room;
+}
+
+function removePeerFromRoom(room, peerId, silent = false) {
+  const existing = room.peers.get(peerId);
+  if (!existing) return;
+  room.peers.delete(peerId);
+
+  const wasStreaming = room.stream && room.stream.hostId === peerId;
+  if (wasStreaming && !silent) {
+    room.stream = null;
+    broadcast(room, {
+      t: 'stream-stop',
+      hostId: peerId,
+      reason: `${existing.name} disconnected`
+    });
+  }
+
+  if (room.peers.size > 0) {
+    broadcastPeers(room);
+    if (!silent) {
+      broadcast(room, {
+        t: 'chat',
+        name: '•',
+        system: true,
+        text: `${existing.name} left (${room.peers.size} connected)`
+      });
+    }
+  } else {
+    rooms.delete(room.code);
+  }
 }
 
 const server = http.createServer((req, res) => {
@@ -131,7 +161,24 @@ const wss = new WebSocketServer({
   maxPayload: 65536
 });
 
+// Periodically terminate dead/half-open mobile sockets so room counts stay accurate.
+const heartbeatInterval = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) {
+      try { ws.terminate(); } catch {}
+      continue;
+    }
+    ws.isAlive = false;
+    try { ws.ping(); } catch {}
+  }
+}, 25000);
+
+wss.on('close', () => clearInterval(heartbeatInterval));
+
 wss.on('connection', ws => {
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+
   const peerId = safePeerId();
   let room = null;
   let peer = null;
@@ -171,9 +218,28 @@ wss.on('connection', ws => {
       const name = clean(message.name, 28).trim() || 'Guest';
       const rawKind = clean(message.kind, 16).trim();
       const kind = ['web', 'extension', 'android'].includes(rawKind) ? rawKind : 'web';
+      const clientId = clean(message.clientId, 48).trim();
 
       room = getOrCreateRoom(code);
-      peer = { id: peerId, ws, name, kind };
+
+      // Deduplicate reconnects from the exact same browser tab so mobile blips don't spam joins.
+      let replacedExisting = false;
+      if (clientId) {
+        for (const [oldId, oldPeer] of [...room.peers.entries()]) {
+          if (oldPeer.clientId === clientId && oldId !== peerId) {
+            replacedExisting = true;
+            if (room.stream && room.stream.hostId === oldId) {
+              room.stream.hostId = peerId;
+              room.stream.hostName = name;
+            }
+            oldPeer.replaced = true;
+            room.peers.delete(oldId);
+            try { oldPeer.ws.close(); } catch {}
+          }
+        }
+      }
+
+      peer = { id: peerId, clientId, ws, name, kind, replaced: false };
       room.peers.set(peerId, peer);
 
       // Welcome packet for modern clients (legacy clients simply ignore unknown `t: 'welcome'`).
@@ -197,12 +263,14 @@ wss.on('connection', ws => {
       }
 
       broadcastPeers(room);
-      broadcast(room, {
-        t: 'chat',
-        name: '•',
-        system: true,
-        text: `${name} joined (${room.peers.size} connected)`
-      });
+      if (!replacedExisting) {
+        broadcast(room, {
+          t: 'chat',
+          name: '•',
+          system: true,
+          text: `${name} joined (${room.peers.size} connected)`
+        });
+      }
       return;
     }
 
@@ -418,30 +486,8 @@ wss.on('connection', ws => {
     closed = true;
     clearInterval(resetTimer);
 
-    if (!room || !peer) return;
-    room.peers.delete(peerId);
-
-    const wasStreaming = room.stream && room.stream.hostId === peerId;
-    if (wasStreaming) {
-      room.stream = null;
-      broadcast(room, {
-        t: 'stream-stop',
-        hostId: peerId,
-        reason: `${peer.name} disconnected`
-      });
-    }
-
-    if (room.peers.size > 0) {
-      broadcastPeers(room);
-      broadcast(room, {
-        t: 'chat',
-        name: '•',
-        system: true,
-        text: `${peer.name} left (${room.peers.size} connected)`
-      });
-    } else {
-      rooms.delete(room.code);
-    }
+    if (!room || !peer || peer.replaced) return;
+    removePeerFromRoom(room, peerId, false);
   });
 
   ws.on('error', err => {

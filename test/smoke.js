@@ -125,7 +125,14 @@ async function testSyncEngine() {
   assert.strictEqual(ctlMsgs.length, 1, 'Real user seek should emit ctl');
   assert.strictEqual(ctlMsgs[0].time, 120, 'Emitted ctl time should match user seek');
 
-  // 4) Clock offset updates via pong.
+  // 4) Pause right after programmatic play() must NOT echo back as a user pause.
+  const sentBefore = sent.filter(m => m.t === 'ctl').length;
+  sync.receive({ t: 'state', playing: true, time: 120, rate: 1, at: Date.now(), seq: 10 });
+  video.paused = true;
+  video.emit('pause');
+  assert.strictEqual(sent.filter(m => m.t === 'ctl').length, sentBefore, 'Spurious pause after programmatic play must not echo');
+
+  // 5) Clock offset updates via pong.
   sync.receive({ t: 'pong', c: now - 40, s: now + 500 });
   assert.ok(Math.abs(sync.getStatus().offsetMs - 500) < 100, 'Expected clock offset near +500ms');
 
@@ -176,53 +183,65 @@ async function testServer() {
     const hostWelcome = await host.next(m => m.t === 'welcome');
     assert.ok(hostWelcome.id, 'Host should receive peerId');
 
-    friend.sendJson({ t: 'join', room: 'smoke-room', name: 'Friend', kind: 'web' });
+    friend.sendJson({ t: 'join', room: 'smoke-room', name: 'Friend', kind: 'web', clientId: 'tab-friend-1' });
     const friendWelcome = await friend.next(m => m.t === 'welcome');
     assert.strictEqual(friendWelcome.peers.length, 2, 'Room should list 2 peers');
 
+    // Reconnect from SAME clientId must replace old socket silently without duplicating peer count.
+    const friend2 = await connectWs(port);
+    friend2.sendJson({ t: 'join', room: 'smoke-room', name: 'Friend', kind: 'web', clientId: 'tab-friend-1' });
+    const friend2Welcome = await friend2.next(m => m.t === 'welcome');
+    assert.strictEqual(friend2Welcome.peers.length, 2, 'Reconnect with same clientId must stay at 2 peers');
+    friend2.close();
+    // Drain old friend disconnect & re-join cleanly for remaining assertions
+    const friendRejoin = await connectWs(port);
+    friendRejoin.sendJson({ t: 'join', room: 'smoke-room', name: 'Friend', kind: 'web', clientId: 'tab-friend-2' });
+    const fWelcome = await friendRejoin.next(m => m.t === 'welcome');
+    assert.strictEqual(fWelcome.peers.length, 2, 'Room should still list 2 peers');
+
     // Playback ctl -> state with monotonic seq
     host.sendJson({ t: 'ctl', playing: true, time: 42.5, rate: 1, at: Date.now() });
-    const st1 = await friend.next(m => m.t === 'state');
+    const st1 = await friendRejoin.next(m => m.t === 'state');
     assert.strictEqual(st1.time, 42.5);
     assert.strictEqual(st1.playing, true);
     assert.strictEqual(st1.seq, 1);
 
     // P2P local file stream lifecycle
     host.sendJson({ t: 'stream-start', mode: 'file', title: 'movie.mp4', duration: 7200 });
-    const started = await friend.next(m => m.t === 'stream-start');
+    const started = await friendRejoin.next(m => m.t === 'stream-start');
     assert.strictEqual(started.stream.title, 'movie.mp4');
     assert.strictEqual(started.stream.canSeek, true);
 
     // Viewer requests stream -> host receives stream-request
-    friend.sendJson({ t: 'stream-request' });
+    friendRejoin.sendJson({ t: 'stream-request' });
     const reqMsg = await host.next(m => m.t === 'stream-request');
-    assert.strictEqual(reqMsg.from, friendWelcome.id);
+    assert.strictEqual(reqMsg.from, fWelcome.id);
 
     // Targeted WebRTC signaling relay (offer / answer / ice)
     const fakeOffer = { type: 'offer', sdp: 'v=0\r\n' + 'x'.repeat(12000) }; // > 8KB to verify raised maxPayload
-    host.sendJson({ t: 'signal', to: friendWelcome.id, data: fakeOffer });
-    const gotOffer = await friend.next(m => m.t === 'signal');
+    host.sendJson({ t: 'signal', to: fWelcome.id, data: fakeOffer });
+    const gotOffer = await friendRejoin.next(m => m.t === 'signal');
     assert.strictEqual(gotOffer.from, hostWelcome.id);
     assert.strictEqual(gotOffer.data.sdp.length, fakeOffer.sdp.length);
 
     // Two-way control: viewer pauses & seeks host
-    friend.sendJson({ t: 'host-ctl', action: 'seek', value: 1234 });
+    friendRejoin.sendJson({ t: 'host-ctl', action: 'seek', value: 1234 });
     const gotHostCtl = await host.next(m => m.t === 'host-ctl');
     assert.strictEqual(gotHostCtl.action, 'seek');
     assert.strictEqual(gotHostCtl.value, 1234);
 
     // Host disconnects -> viewer gets stream-stop
     host.close();
-    const stopped = await friend.next(m => m.t === 'stream-stop');
+    const stopped = await friendRejoin.next(m => m.t === 'stream-stop');
     assert.strictEqual(stopped.hostId, hostWelcome.id);
 
     // Ping/pong compatibility check
     const pingAt = Date.now();
-    friend.sendJson({ t: 'ping', c: pingAt });
-    const pong = await friend.next(m => m.t === 'pong');
+    friendRejoin.sendJson({ t: 'ping', c: pingAt });
+    const pong = await friendRejoin.next(m => m.t === 'pong');
     assert.strictEqual(pong.c, pingAt);
 
-    friend.close();
+    friendRejoin.close();
     console.log('PASS: server HTTP + WS + WebRTC signaling + host-ctl checks');
   } finally {
     child.kill();

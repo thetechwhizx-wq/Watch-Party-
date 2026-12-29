@@ -105,9 +105,14 @@
             <div class="row">
               <label class="file-btn">
                 Pick movie file
-                <input type="file" id="file" accept="video/*,.mkv,.avi,.mov,.mp4,.webm" hidden>
+                <input type="file" id="file" accept="video/*" hidden>
               </label>
               <button id="stopStreamFile" class="danger" hidden>Stop streaming</button>
+              <select id="streamQuality" title="P2P stream quality">
+                <option value="1000000">Data saver (1 Mbps)</option>
+                <option value="2500000" selected>Balanced (2.5 Mbps)</option>
+                <option value="5000000">High (5 Mbps)</option>
+              </select>
               <span id="fileInfo" class="hint"></span>
             </div>
             <label class="toggle">
@@ -116,7 +121,8 @@
             </label>
             <p id="fileWarn" class="hint warn" hidden></p>
             <p class="hint">
-              Streams peer-to-peer over WebRTC directly from your device—no upload wait and no server limits. Either of you can pause, skip, or change speed. Uncheck the box above if <strong>both</strong> of you already downloaded the exact same file and want lossless direct sync.
+              <strong>Lossless original quality:</strong> uncheck the box above and both pick the same downloaded movie file—zero upload bandwidth and full crisp quality on both Android and iPhone.
+              <br><strong>Only 1 person has it:</strong> keep it checked to stream peer-to-peer over WebRTC (either of you can pause or skip). Note: phone upload speeds limit live stream quality compared to local copies.
             </p>
           </div>
 

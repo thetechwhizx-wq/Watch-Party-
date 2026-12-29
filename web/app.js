@@ -6,6 +6,26 @@
     { urls: ['stun:stun2.l.google.com:19302', 'stun:stun3.l.google.com:19302'] }
   ];
 
+  const IS_MOBILE = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+
+  function safeStorageGet(store, key) {
+    try { return store.getItem(key) || ''; } catch { return ''; }
+  }
+  function safeStorageSet(store, key, val) {
+    try { store.setItem(key, val); } catch {}
+  }
+
+  function getClientId() {
+    let cid = safeStorageGet(sessionStorage, 'wp_client_id');
+    if (!cid) {
+      cid = Math.random().toString(36).slice(2) + Date.now().toString(36);
+      safeStorageSet(sessionStorage, 'wp_client_id', cid);
+    }
+    return cid;
+  }
+
+  const CLIENT_ID = getClientId();
+
   // App state
   let ws = null;
   let sync = null;
@@ -14,6 +34,7 @@
   let myName = '';
   let peers = [];
   let reconnectTimer = null;
+  let reconnectAttempts = 0;
   let pingTimer = null;
   let statusTimer = null;
   let ytPollTimer = null;
@@ -22,6 +43,8 @@
   let hlsScriptPromise = null;
   let toastTimer = null;
   let intentionallyLeft = false;
+  let lastSysText = '';
+  let lastSysAt = 0;
 
   // Player state
   let player = null; // HTMLVideoElement or YT wrapper
@@ -60,6 +83,12 @@
   }
 
   function addLog(text, sender = null, isSystem = false) {
+    if (isSystem) {
+      const now = Date.now();
+      if (text === lastSysText && now - lastSysAt < 3000) return;
+      lastSysText = text;
+      lastSysAt = now;
+    }
     const el = document.createElement('div');
     el.className = isSystem ? 'msg sys' : 'msg';
     if (isSystem) {
@@ -272,22 +301,42 @@
     return hlsScriptPromise;
   }
 
-  async function playDirectOrHls(src, isHls = false, onInfo = null, isLocal = false) {
+  async function playDirectOrHls(src, isHls = false, onInfo = null, isLocal = false, localFile = null) {
     stopStreaming(true);
     closeViewerPC();
     clearStage();
     mode = isLocal ? 'local-sync' : 'link';
     ensureSync();
 
+    // Create the local blob URL AFTER stopStreaming()/cleanup so it is never prematurely revoked!
+    let mediaSrc = src;
+    if (localFile) {
+      revokeObjectUrl();
+      currentObjectUrl = URL.createObjectURL(localFile);
+      mediaSrc = currentObjectUrl;
+    }
+
     const v = document.createElement('video');
     v.controls = true;
     v.playsInline = true;
+    v.setAttribute('playsinline', '');
+    v.setAttribute('webkit-playsinline', '');
     v.preload = 'auto';
     player = v;
     $('screen').append(v);
 
     v.onloadedmetadata = () => onInfo?.(v);
-    v.onerror = () => addLog('This video could not be played in the browser. Try an MP4 (H.264 + AAC) or stream it via Local Movie mode.', null, true);
+    v.onerror = () => {
+      const errCode = v.error?.code;
+      const msg = isLocal
+        ? `This video file could not be decoded by your browser (code ${errCode || '?'}). On mobile, MP4 (H.264 + AAC) works best; MKV/HEVC/AC3 often fail in mobile browsers.`
+        : 'This video could not be played in the browser. Try an MP4 (H.264 + AAC) link.';
+      addLog(msg, null, true);
+      if (isLocal) {
+        $('fileWarn').hidden = false;
+        $('fileWarn').textContent = msg;
+      }
+    };
 
     if (isHls && !v.canPlayType('application/vnd.apple.mpegurl')) {
       try {
@@ -295,24 +344,25 @@
         if (player !== v) return;
         if (Hls.isSupported()) {
           hlsInstance = new Hls({ enableWorker: true });
-          hlsInstance.loadSource(src);
+          hlsInstance.loadSource(mediaSrc);
           hlsInstance.attachMedia(v);
           hlsInstance.on(Hls.Events.ERROR, (_, data) => {
             if (data.fatal) addLog(`HLS error: ${data.type} (${data.details})`, null, true);
           });
         } else {
-          v.src = src;
+          v.src = mediaSrc;
         }
       } catch (err) {
         addLog(err.message, null, true);
-        v.src = src;
+        v.src = mediaSrc;
       }
     } else {
-      v.src = src;
+      v.src = mediaSrc;
+      v.load();
     }
 
     sync.attach(v);
-    setStageBadge(isLocal ? 'Local sync (both have file)' : (isHls ? 'Synced HLS stream' : 'Synced video link'));
+    setStageBadge(isLocal ? 'Local sync (lossless)' : (isHls ? 'Synced HLS stream' : 'Synced video link'));
   }
 
   async function playYouTube(videoId) {
@@ -335,59 +385,70 @@
 
     let yt = null;
     let playing = false;
+    let hasPlayedOnce = false;
     let lastTime = 0;
     let lastAt = Date.now();
     let quietUntil = 0;
+    let playAttemptAt = 0;
+
+    const safeCall = (fn, fallback) => {
+      try { return fn(); } catch { return fallback; }
+    };
 
     const fakeVideo = new EventTarget();
     const emit = n => fakeVideo.dispatchEvent(new Event(n));
 
     Object.defineProperties(fakeVideo, {
       paused: { get: () => !playing },
-      duration: { get: () => (yt?.getDuration?.() || NaN) },
+      duration: { get: () => safeCall(() => yt?.getDuration?.(), NaN) || NaN },
       readyState: {
         get: () => {
-          const st = yt?.getPlayerState?.();
+          const st = safeCall(() => yt?.getPlayerState?.(), -1);
           return st === 3 ? 2 : 4;
         }
       },
       seeking: { get: () => Date.now() < quietUntil },
       currentTime: {
-        get: () => (yt?.getCurrentTime?.() || 0),
+        get: () => safeCall(() => yt?.getCurrentTime?.(), 0) || 0,
         set: t => {
-          quietUntil = Date.now() + 1400;
+          quietUntil = Date.now() + 1800;
           lastTime = t;
           lastAt = Date.now();
-          const st = yt?.getPlayerState?.();
-          if (st === -1 || st === 5) yt.cueVideoById(videoId, t);
-          else yt.seekTo(t, true);
-          setTimeout(() => emit('seeked'), 350);
+          const st = safeCall(() => yt?.getPlayerState?.(), -1);
+          safeCall(() => {
+            if (st === -1 || st === 5) yt.cueVideoById(videoId, t);
+            else yt.seekTo(t, true);
+          });
+          setTimeout(() => emit('seeked'), 400);
         }
       },
       playbackRate: {
-        get: () => (yt?.getPlaybackRate?.() || 1),
+        get: () => safeCall(() => yt?.getPlaybackRate?.(), 1) || 1,
         set: r => {
-          const avail = yt?.getAvailablePlaybackRates?.() || [];
-          if (avail.includes(r)) yt.setPlaybackRate(r);
+          safeCall(() => {
+            const avail = yt?.getAvailablePlaybackRates?.() || [];
+            if (avail.includes(r)) yt.setPlaybackRate(r);
+          });
         }
       }
     });
 
-    fakeVideo.pause = () => yt?.pauseVideo?.();
+    fakeVideo.pause = () => safeCall(() => yt?.pauseVideo?.());
     fakeVideo.play = () => {
-      yt?.playVideo?.();
+      playAttemptAt = Date.now();
+      safeCall(() => yt?.playVideo?.());
       return new Promise((ok, no) => {
         setTimeout(() => {
-          const st = yt?.getPlayerState?.();
-          if (st === -1 || st === 5) no({ name: 'NotAllowedError' });
+          const st = safeCall(() => yt?.getPlayerState?.(), -1);
+          if (st === -1 || st === 5 || st === 2) no({ name: 'NotAllowedError' });
           else ok();
-        }, 2500);
+        }, 1800);
       });
     };
 
     yt = new YT.Player(holder, {
       videoId,
-      playerVars: { playsinline: 1, rel: 0, modestbranding: 1 },
+      playerVars: { playsinline: 1, rel: 0, modestbranding: 1, origin: location.origin },
       events: {
         onReady: () => {
           player = fakeVideo;
@@ -399,7 +460,7 @@
             const t = fakeVideo.currentTime;
             const n = Date.now();
             const jump = t - lastTime - (playing ? ((n - lastAt) / 1000) * fakeVideo.playbackRate : 0);
-            if (!document.hidden && n > quietUntil && Math.abs(jump) > 1.5) emit('seeked');
+            if (!document.hidden && n > quietUntil && hasPlayedOnce && Math.abs(jump) > 1.8) emit('seeked');
             lastTime = t;
             lastAt = n;
           }, 500);
@@ -407,15 +468,21 @@
         onStateChange: e => {
           if (e.data === 1) {
             playing = true;
+            hasPlayedOnce = true;
             $('tapOverlay').hidden = true;
             emit('play');
           } else if (e.data === 2 || e.data === 0) {
+            const wasPlaying = playing;
             playing = false;
-            emit('pause');
+            // Mobile YouTube often emits a spurious PAUSED event during initial autoplay rejection
+            // or right after a programmatic play()/seekTo(). Never broadcast that as a user pause!
+            if (e.data === 0 || (wasPlaying && Date.now() - playAttemptAt > 2500)) {
+              emit('pause');
+            }
           }
         },
         onPlaybackRateChange: () => emit('ratechange'),
-        onError: () => addLog('YouTube blocked embedding this video. Try a different video or Share Tab.', null, true)
+        onError: () => addLog('YouTube blocked embedding this video. Try a different video.', null, true)
       }
     });
   }
@@ -465,6 +532,38 @@
     });
   }
 
+  function applyVideoQuality(pc) {
+    const targetBitrate = Number($('streamQuality')?.value) || 2500000;
+    try {
+      for (const sender of pc.getSenders()) {
+        if (sender.track?.kind !== 'video') continue;
+        const params = sender.getParameters();
+        if (!params.encodings || !params.encodings.length) {
+          params.encodings = [{}];
+        }
+        params.encodings[0].maxBitrate = targetBitrate;
+        params.encodings[0].scaleResolutionDownBy = 1;
+        params.degradationPreference = 'maintain-resolution';
+        sender.setParameters(params).catch(() => {});
+      }
+    } catch {
+      // Some browsers restrict setParameters fields.
+    }
+  }
+
+  function preferH264(transceiver) {
+    try {
+      if (typeof RTCRtpSender.getCapabilities !== 'function' || typeof transceiver.setCodecPreferences !== 'function') return;
+      const caps = RTCRtpSender.getCapabilities('video');
+      if (!caps?.codecs?.length) return;
+      const h264 = caps.codecs.filter(c => /h264/i.test(c.mimeType));
+      const others = caps.codecs.filter(c => !/h264/i.test(c.mimeType));
+      if (h264.length) transceiver.setCodecPreferences([...h264, ...others]);
+    } catch {
+      // Ignore if unsupported.
+    }
+  }
+
   async function hostCreateOffer(viewerId) {
     if (mode !== 'stream-host' || !outboundMediaStream || viewerId === myId) return;
 
@@ -479,7 +578,11 @@
     hostPCs.set(viewerId, entry);
 
     for (const track of outboundMediaStream.getTracks()) {
-      pc.addTrack(track, outboundMediaStream);
+      const sender = pc.addTrack(track, outboundMediaStream);
+      if (track.kind === 'video') {
+        const transceiver = pc.getTransceivers().find(t => t.sender === sender);
+        if (transceiver) preferH264(transceiver);
+      }
     }
 
     pc.onicecandidate = e => {
@@ -489,7 +592,9 @@
     };
 
     pc.onconnectionstatechange = () => {
-      if (['failed', 'closed'].includes(pc.connectionState)) {
+      if (pc.connectionState === 'connected') {
+        applyVideoQuality(pc);
+      } else if (['failed', 'closed'].includes(pc.connectionState)) {
         const cur = hostPCs.get(viewerId);
         if (cur?.pc === pc) hostPCs.delete(viewerId);
       }
@@ -498,6 +603,7 @@
     try {
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
+      applyVideoQuality(pc);
       send({ t: 'signal', to: viewerId, data: { type: 'offer', sdp: pc.localDescription } });
       sendStreamTelemetry();
     } catch (err) {
@@ -556,6 +662,8 @@
     const v = document.createElement('video');
     v.controls = true;
     v.playsInline = true;
+    v.setAttribute('playsinline', '');
+    v.setAttribute('webkit-playsinline', '');
     v.preload = 'auto';
     if (!supportsVideoCapture(v)) {
       $('fileWarn').hidden = false;
@@ -714,6 +822,8 @@
 
     const v = document.createElement('video');
     v.playsInline = true;
+    v.setAttribute('playsinline', '');
+    v.setAttribute('webkit-playsinline', '');
     v.autoplay = true;
     v.volume = Number($('rVol').value) || 1;
     v.muted = false;
@@ -766,9 +876,14 @@
         inbound.addTrack(e.track);
         viewerVideoEl.srcObject = inbound;
       }
+      // Try unmuted autoplay first; if mobile blocks it, auto-play muted so video starts immediately.
       viewerVideoEl.play().catch(err => {
         if (err?.name === 'NotAllowedError') {
-          $('tapOverlay').hidden = false;
+          viewerVideoEl.muted = true;
+          $('rMute').textContent = 'Unmute';
+          viewerVideoEl.play()
+            .then(() => toast('Playing muted — tap Unmute for sound'))
+            .catch(() => { $('tapOverlay').hidden = false; });
         }
       });
     };
@@ -855,20 +970,28 @@
     if (intentionallyLeft) return;
     clearTimeout(reconnectTimer);
     if (ws) {
-      try { ws.close(); } catch {}
+      const old = ws;
+      ws = null;
+      // Detach handlers BEFORE closing so the old socket never triggers a duplicate reconnect storm!
+      old.onopen = old.onmessage = old.onerror = old.onclose = null;
+      try { old.close(); } catch {}
     }
 
     setConnStatus('warn', 'Connecting…');
     const wsUrl = location.origin.replace(/^http/, 'ws');
-    ws = new WebSocket(wsUrl);
+    const localWs = new WebSocket(wsUrl);
+    ws = localWs;
 
-    ws.onopen = () => {
+    localWs.onopen = () => {
+      if (localWs !== ws || intentionallyLeft) return;
+      reconnectAttempts = 0;
       setConnStatus('ok', 'Connected');
-      send({ t: 'join', room: roomCode, name: myName, kind: 'web' });
+      send({ t: 'join', room: roomCode, name: myName, kind: 'web', clientId: CLIENT_ID });
       ensureSync().ping();
     };
 
-    ws.onmessage = e => {
+    localWs.onmessage = e => {
+      if (localWs !== ws || intentionallyLeft) return;
       let m;
       try { m = JSON.parse(e.data); } catch { return; }
 
@@ -879,8 +1002,10 @@
           activeStream = m.stream || null;
           renderPeers();
           if (activeStream && activeStream.hostId !== myId) {
-            prepareViewerStage(activeStream);
-            send({ t: 'stream-request' });
+            if (mode !== 'stream-viewer' || !viewerPC) {
+              prepareViewerStage(activeStream);
+              send({ t: 'stream-request' });
+            }
           } else if (m.video) {
             openSharedUrl(m.video);
           }
@@ -905,7 +1030,6 @@
 
         case 'video-clear':
           sharedUrl = null;
-          sync?.resetState();
           break;
 
         case 'stream-start':
@@ -959,32 +1083,39 @@
       }
     };
 
-    ws.onclose = () => {
-      if (intentionallyLeft) return;
+    localWs.onclose = () => {
+      if (localWs !== ws || intentionallyLeft) return;
+      ws = null;
       setConnStatus('bad', 'Reconnecting…');
-      reconnectTimer = setTimeout(connect, 2000);
+      const delay = Math.min(8000, 1500 * Math.pow(1.5, reconnectAttempts++));
+      reconnectTimer = setTimeout(connect, delay);
     };
   }
 
   function joinRoom() {
     myName = $('name').value.trim() || 'Guest';
-    localStorage.setItem('wp_name', myName);
+    safeStorageSet(localStorage, 'wp_name', myName);
 
     roomCode = $('code').value.trim() || Math.random().toString(36).slice(2, 8);
     history.replaceState(null, '', `?room=${encodeURIComponent(roomCode)}`);
 
     intentionallyLeft = false;
+    reconnectAttempts = 0;
     $('roomCode').textContent = roomCode;
     $('lobby').hidden = true;
     $('room').hidden = false;
     $('log').replaceChildren();
+    lastSysText = '';
     updateExtInfo();
     awake();
 
-    // Browser capability hints
-    if (!navigator.mediaDevices?.getDisplayMedia) {
+    // Honest browser capability detection for Share Tab
+    if (!navigator.mediaDevices?.getDisplayMedia || IS_MOBILE) {
+      $('shareScreen').disabled = true;
       $('screenWarn').hidden = false;
-      $('screenWarn').textContent = 'Screen/Tab sharing requires HTTPS (or localhost) in a desktop browser.';
+      $('screenWarn').textContent = IS_MOBILE
+        ? 'Screen / Tab sharing is not supported by mobile browsers (Android Chrome or iOS Safari). On mobile, use the Watch Party Android APK (Actions → Build APK) to sync Cinejoy directly, or share a tab from a laptop.'
+        : 'Screen / Tab sharing requires HTTPS (or localhost) in Chrome, Edge, or Firefox desktop.';
     }
 
     ensureSync();
@@ -1008,8 +1139,10 @@
     sync?.stop();
     sync = null;
     if (ws) {
-      try { ws.close(); } catch {}
+      const old = ws;
       ws = null;
+      old.onopen = old.onmessage = old.onerror = old.onclose = null;
+      try { old.close(); } catch {}
     }
     sharedUrl = null;
     activeStream = null;
@@ -1022,7 +1155,7 @@
 
   // ---------- UI Wiring ----------
 
-  $('name').value = localStorage.getItem('wp_name') || '';
+  $('name').value = safeStorageGet(localStorage, 'wp_name');
   $('code').value = new URLSearchParams(location.search).get('room') || '';
 
   $('join').onclick = joinRoom;
@@ -1034,6 +1167,12 @@
   $('copyServer').onclick = () => copyText(location.origin, 'Server URL copied!');
   $('copyRoom').onclick = () => copyText(roomCode, 'Room code copied!');
   $('copyInviteExt').onclick = () => copyText(`${location.origin}/?room=${encodeURIComponent(roomCode)}`, 'Invite link copied!');
+
+  // Live bitrate update when host switches quality during an active stream
+  $('streamQuality').onchange = () => {
+    for (const entry of hostPCs.values()) applyVideoQuality(entry.pc);
+    toast(`Stream quality set to ${$('streamQuality').selectedOptions[0].textContent}`);
+  };
 
   // Tabs
   document.querySelectorAll('.tab').forEach(btn => {
@@ -1056,16 +1195,12 @@
     if ($('streamFileToggle').checked) {
       startLocalFileStream(f).catch(() => {});
     } else {
-      stopStreaming(true);
-      closeViewerPC();
+      if (sharedUrl) send({ t: 'video-clear' });
       sharedUrl = null;
-      send({ t: 'video-clear' });
-      revokeObjectUrl();
-      currentObjectUrl = URL.createObjectURL(f);
-      $('fileInfo').textContent = `${f.name} (local copy)`;
-      playDirectOrHls(currentObjectUrl, false, v => {
+      $('fileInfo').textContent = `${f.name} (local lossless copy)`;
+      playDirectOrHls(null, false, v => {
         send({ t: 'chat', text: `loaded local copy: ${f.name} (${fmtTime(v.duration)})` });
-      }, true);
+      }, true, f);
     }
   };
 
@@ -1160,8 +1295,12 @@
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && !$('room').hidden) {
       awake();
-      sync?.ping();
-      if (mode === 'link' || mode === 'local-sync') sync?.resync();
+      if (!ws || ws.readyState === WebSocket.CLOSED) {
+        connect();
+      } else {
+        sync?.ping();
+        if (mode === 'link' || mode === 'local-sync') sync?.resync();
+      }
     }
   });
 })();
