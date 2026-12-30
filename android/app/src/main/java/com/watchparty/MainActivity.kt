@@ -742,53 +742,65 @@ class MainActivity : Activity() {
     }
 
     private fun showHome() {
-        val roomLabel = TextUtils.htmlEncode(if (room.isNotEmpty()) room else "Not joined yet")
-        val roomStateColor = if (connected) "#3dd68c" else "#f59e0b"
-        val webUrl = TextUtils.htmlEncode(
-            if (room.isNotEmpty()) {
-                "${server.removeSuffix("/")}/?room=${Uri.encode(room)}"
-            } else {
-                server
-            }
-        )
-        val favButton = if (favoriteUrl.startsWith("http")) {
-            val safeFav = TextUtils.htmlEncode(favoriteUrl)
-            val favLabel = TextUtils.htmlEncode(runCatching { Uri.parse(favoriteUrl).host ?: "Favorite" }.getOrDefault("Favorite"))
-            """<a class="btn" href="$safeFav">Open Favorite ($favLabel)</a>"""
+        val roomLabel = TextUtils.htmlEncode(if (room.isNotEmpty()) room else "Not joined")
+        val roomStateColor = if (connected) "#2dd4a0" else "#f59e0b"
+        val baseWeb = if (room.isNotEmpty()) {
+            "${server.removeSuffix("/")}/?room=${Uri.encode(room)}"
         } else {
-            ""
+            server.removeSuffix("/")
         }
+        val webUrl = TextUtils.htmlEncode(baseWeb)
+        val linkUrl = TextUtils.htmlEncode(if (room.isNotEmpty()) "$baseWeb&mode=link" else "$baseWeb/?mode=link")
+        val siteTarget = if (favoriteUrl.startsWith("http")) favoriteUrl else "https://www.google.com/search?q=cinejoy"
+        val siteSub = if (favoriteUrl.startsWith("http")) {
+            runCatching { Uri.parse(favoriteUrl).host ?: "Saved site" }.getOrDefault("Saved site")
+        } else {
+            "Search or type URL"
+        }
+        val safeSite = TextUtils.htmlEncode(siteTarget)
+        val safeSiteSub = TextUtils.htmlEncode(siteSub)
+
         val html = """
             <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
             <style>
-              body{margin:0;padding:20px 16px;font:15px/1.45 system-ui,sans-serif;background:#0b0d12;color:#f3f5f8}
-              h1{margin:0 0 6px;font-size:21px}.dot{display:inline-block;width:10px;height:10px;border-radius:99px;background:#f5c451;margin-right:8px}
-              .sub{color:#98a1b5;margin:0 0 16px;font-size:13px}
-              .card{background:#12151c;border:1px solid #2a3142;border-radius:12px;padding:14px;margin-bottom:12px}
-              .step{display:flex;gap:10px;margin:8px 0;font-size:14px}.num{flex:none;width:22px;height:22px;border-radius:99px;background:#f5c451;color:#101319;font-weight:700;text-align:center;line-height:22px;font-size:12px}
-              .pill{display:inline-block;padding:3px 9px;border-radius:99px;background:#181c26;color:$roomStateColor;font-size:12px;font-weight:700;margin-left:6px}
-              .btn{display:block;width:100%;box-sizing:border-box;text-align:center;text-decoration:none;background:#f5c451;color:#101319;font-weight:700;padding:12px;border-radius:9px;margin-top:8px}
-              .btn.sec{background:#181c26;color:#f3f5f8;border:1px solid #2a3142}
-              .tip{font-size:12px;color:#98a1b5;margin:8px 0 0}
+              *{box-sizing:border-box}
+              body{margin:0;padding:18px 14px;font:14px/1.4 system-ui,sans-serif;background:#0b0d12;color:#f4f6fa}
+              .head{display:flex;align-items:center;justify-content:space-between;margin-bottom:16px}
+              .brand{display:flex;align-items:center;gap:8px;font-size:19px;font-weight:800}
+              .mark{width:24px;height:24px;border-radius:6px;background:#f5c451;color:#101319;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:900}
+              .pill{padding:3px 9px;border-radius:99px;background:#181c26;border:1px solid #2a3142;color:$roomStateColor;font-size:11px;font-weight:700}
+              .grid{display:grid;grid-template-columns:1fr;gap:10px}
+              .card{display:flex;align-items:center;gap:12px;text-decoration:none;color:#f4f6fa;background:#12151c;border:1px solid #2a3142;border-radius:14px;padding:14px}
+              .card.featured{border-color:rgba(245,196,81,0.5);background:rgba(245,196,81,0.08)}
+              .ico{width:40px;height:40px;border-radius:10px;background:#232838;display:flex;align-items:center;justify-content:center;font-size:20px;flex:none}
+              .card.featured .ico{background:#f5c451;color:#101319}
+              .txt strong{display:block;font-size:15px}
+              .txt span{display:block;font-size:12px;color:#98a2b7;margin-top:2px}
+              .tip{margin:14px 2px 0;font-size:12px;color:#98a2b7;text-align:center}
             </style></head><body>
-              <h1><span class="dot"></span>Watch Party</h1>
-              <p class="sub">Status: <span class="pill">$roomLabel</span></p>
-              <div class="card">
-                <strong>Quick open</strong>
-                $favButton
-                <a class="btn${if (favButton.isNotEmpty()) " sec" else ""}" href="https://www.google.com/search?q=cinejoy">Search Cinejoy on Google</a>
-                <a class="btn sec" href="https://www.google.com">Open Google Search</a>
-                <a class="btn sec" href="$webUrl">Open Web App (Local MP4 / YouTube)</a>
-                <p class="tip">Once you open your working streaming site, tap the status bar → <b>Save current page as Favorite</b> for one-tap access next time.</p>
+              <div class="head">
+                <div class="brand"><span class="mark">▶</span>Watch Party</div>
+                <span class="pill">$roomLabel</span>
               </div>
-              <div class="card">
-                <strong>How to watch together:</strong>
-                <div class="step"><span class="num">1</span><span>Tap <b>Room</b> below on both phones and enter the <b>same room code</b> (or paste the invite link).</span></div>
-                <div class="step"><span class="num">2</span><span>Search or type the working movie site URL in the top bar.</span></div>
-                <div class="step"><span class="num">3</span><span>Tap <b>Send Page</b> so your friend's app opens the exact same page.</span></div>
-                <div class="step"><span class="num">4</span><span>Press <b>Play</b> once on the video. Wait for the status bar to turn <b>green ("Synced")</b>.</span></div>
-                <p class="tip">If an ad video gets picked instead of the movie, tap the status bar → <b>Use video</b> to switch frames.</p>
+              <div class="grid">
+                <a class="card featured" href="$webUrl">
+                  <div class="ico">🎬</div>
+                  <div class="txt"><strong>Both Have the File</strong><span>Best 4K quality · Zero buffer + voice</span></div>
+                </a>
+                <a class="card" href="$webUrl">
+                  <div class="ico">📡</div>
+                  <div class="txt"><strong>Stream to Friend</strong><span>Only you need the file downloaded</span></div>
+                </a>
+                <a class="card" href="$linkUrl">
+                  <div class="ico">▶</div>
+                  <div class="txt"><strong>YouTube / Link</strong><span>Paste URL · Auto ad-pause</span></div>
+                </a>
+                <a class="card" href="$safeSite">
+                  <div class="ico">📺</div>
+                  <div class="txt"><strong>Cinejoy / Sites</strong><span>$safeSiteSub · tap Send Page</span></div>
+                </a>
               </div>
+              <p class="tip">Tap <b>Room</b> below on both phones to join the same code.<br>On any site, tap the status bar → <b>Save Favorite</b> or <b>Speakerphone boost</b>.</p>
             </body></html>
         """.trimIndent()
         web.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)

@@ -178,6 +178,10 @@ async function testServer() {
     assert.strictEqual(health.status, 200);
     assert.strictEqual(JSON.parse(health.body).status, 'ok');
 
+    const iceRes = await httpGet(port, '/api/ice');
+    assert.strictEqual(iceRes.status, 200);
+    assert.ok(Array.isArray(JSON.parse(iceRes.body).iceServers), '/api/ice should return iceServers array');
+
     for (const p of ['/', '/styles.css', '/app.js', '/sync.js']) {
       const r = await httpGet(port, p);
       assert.strictEqual(r.status, 200, `Expected 200 for ${p}`);
@@ -204,7 +208,8 @@ async function testServer() {
     const friend2Welcome = await friend2.next(m => m.t === 'welcome');
     assert.strictEqual(friend2Welcome.peers.length, 2, 'Reconnect with same clientId must stay at 2 peers');
     friend2.close();
-    // Drain old friend disconnect & re-join cleanly for remaining assertions
+    await host.next(m => m.t === 'peers' && m.peers.length === 1);
+    // Re-join cleanly for remaining assertions
     const friendRejoin = await connectWs(port);
     friendRejoin.sendJson({ t: 'join', room: 'smoke-room', name: 'Friend', kind: 'web', clientId: 'tab-friend-2' });
     const fWelcome = await friendRejoin.next(m => m.t === 'welcome');

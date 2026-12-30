@@ -122,6 +122,25 @@ const server = http.createServer((req, res) => {
     return res.end('Bad request');
   }
 
+  if (pathname === '/api/ice') {
+    const iceServers = [
+      { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+      { urls: ['stun:stun2.l.google.com:19302', 'stun:stun3.l.google.com:19302'] }
+    ];
+    // Optional TURN relay configured via environment variables for strict mobile carrier NATs.
+    if (process.env.TURN_URL) {
+      const turn = { urls: process.env.TURN_URL.split(',').map(s => s.trim()).filter(Boolean) };
+      if (process.env.TURN_USERNAME) turn.username = process.env.TURN_USERNAME;
+      if (process.env.TURN_CREDENTIAL) turn.credential = process.env.TURN_CREDENTIAL;
+      iceServers.push(turn);
+    }
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store'
+    });
+    return res.end(JSON.stringify({ iceServers }));
+  }
+
   if (pathname === '/health') {
     let totalPeers = 0;
     for (const r of rooms.values()) totalPeers += r.peers.size;

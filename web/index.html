@@ -11,7 +11,7 @@
   <main id="lobby">
     <div class="lobby-card">
       <div class="brand"><span class="brand-mark">▶</span>Watch Party</div>
-      <p class="lobby-sub">Lossless local sync, smooth P2P streaming, YouTube, voice chat, and Cinejoy.</p>
+      <p class="lobby-sub">Pick a room, tap what you're watching, enjoy together.</p>
 
       <div class="field">
         <label for="name">Your name</label>
@@ -20,7 +20,7 @@
 
       <div class="field">
         <label for="code">Room code</label>
-        <input id="code" placeholder="Leave blank to create a new room" autocapitalize="off" maxlength="48">
+        <input id="code" placeholder="Leave blank for a new room" autocapitalize="off" maxlength="48">
       </div>
 
       <button id="join" class="primary">Enter Room</button>
@@ -28,13 +28,6 @@
         <span id="rejoinLabel">Rejoin last room</span>
         <span>→</span>
       </button>
-
-      <div class="lobby-features">
-        <span>Lossless local sync (4K)</span>
-        <span>Built-in voice + 250% boost</span>
-        <span>Smooth P2P (1 file needed)</span>
-        <span>YouTube ad &amp; buffer sync</span>
-      </div>
     </div>
   </main>
 
@@ -47,8 +40,8 @@
         <span id="syncPill" class="status-pill" hidden><span class="dot"></span><span id="syncText">—</span></span>
       </div>
       <div class="topbar-right">
-        <button id="readyBtn" class="small ghost" title="Mark yourself ready to watch">Ready?</button>
-        <button id="theaterBtn" class="small ghost" title="Toggle Theater Mode">Theater</button>
+        <button id="readyBtn" class="small ghost">Ready?</button>
+        <button id="theaterBtn" class="small ghost">Theater</button>
         <button id="invite" class="small primary">Invite</button>
         <button id="leave" class="small ghost">Leave</button>
       </div>
@@ -63,8 +56,8 @@
           <div id="screen">
             <div class="empty-stage">
               <div class="empty-icon">🍿</div>
-              <h2>Ready for movie night</h2>
-              <p>Pick a local movie (lossless sync or smooth P2P stream), load a YouTube / HLS link, or use the APK/extension for Cinejoy.</p>
+              <h2>What are you watching?</h2>
+              <p>Choose an option below—everything else stays out of your way.</p>
             </div>
           </div>
           <div id="tapOverlay" class="stage-overlay" hidden>
@@ -73,27 +66,7 @@
           </div>
         </div>
 
-        <!-- Built-in Voice Chat + Movie Volume Boost (counters call audio ducking!) -->
-        <div class="audio-bar">
-          <div class="audio-group">
-            <button id="voiceJoinBtn" class="small primary">🎙 Join Voice</button>
-            <button id="voiceMuteBtn" class="small ghost" hidden>Mute Mic</button>
-            <span id="voiceStatus" class="hint">Talk inside the room—no muffled external call</span>
-          </div>
-          <div class="audio-group">
-            <label class="slider-label" title="Boost movie loudness up to 250% if audio feels low">
-              Movie Boost
-              <input id="movieBoost" type="range" min="1" max="2.5" step="0.1" value="1">
-              <strong id="movieBoostVal">100%</strong>
-            </label>
-            <label class="slider-label" id="voiceVolWrap" hidden title="Adjust friend's voice volume">
-              Voice
-              <input id="voiceVol" type="range" min="0" max="1" step="0.05" value="0.85">
-            </label>
-          </div>
-        </div>
-
-        <!-- Viewer control bar for P2P local-file streams (controls the host's video in real time) -->
+        <!-- Viewer controls for P2P local-file streams -->
         <div id="remoteControls" class="remote-controls" hidden>
           <div id="remoteSeekRow" class="seek-row">
             <input id="remoteSeek" type="range" min="0" max="100" step="0.1" value="0">
@@ -101,9 +74,9 @@
           </div>
           <div class="ctrl-row">
             <div class="ctrl-group" id="remotePlayControls">
-              <button id="rBack" class="small" title="Back 10 seconds">-10s</button>
+              <button id="rBack" class="small">-10s</button>
               <button id="rToggle" class="small primary">Play</button>
-              <button id="rFwd" class="small" title="Forward 10 seconds">+10s</button>
+              <button id="rFwd" class="small">+10s</button>
               <select id="rRate" title="Playback speed">
                 <option value="0.5">0.5×</option>
                 <option value="0.75">0.75×</option>
@@ -117,93 +90,121 @@
               <button id="rMute" class="small ghost">Mute</button>
               <input id="rVol" type="range" min="0" max="1" step="0.05" value="1" title="Your volume">
               <button id="rFull" class="small ghost">Fullscreen</button>
-              <button id="rReconnect" class="small ghost" title="Reconnect stream">Retry</button>
+              <button id="rReconnect" class="small ghost">Retry</button>
             </div>
           </div>
         </div>
 
-        <div class="source-panel">
-          <div class="tabs" role="tablist">
-            <button class="tab active" data-tab="file" role="tab">Local Movie</button>
-            <button class="tab" data-tab="link" role="tab">YouTube / Link</button>
-            <button class="tab" data-tab="screen" role="tab">Share Tab</button>
-            <button class="tab" data-tab="ext" role="tab">Extension / APK</button>
+        <!-- Built-in Voice Chat + Movie Volume Boost -->
+        <div class="audio-bar">
+          <div class="audio-group">
+            <button id="voiceJoinBtn" class="small primary">🎙 Join Voice</button>
+            <button id="voiceMuteBtn" class="small ghost" hidden>Mute Mic</button>
+            <span id="voiceStatus" class="hint">Voice inside app</span>
           </div>
+          <div class="audio-group">
+            <label class="slider-label" title="Boost movie volume up to 250%">
+              Movie Boost
+              <input id="movieBoost" type="range" min="1" max="2.5" step="0.1" value="1">
+              <strong id="movieBoostVal">100%</strong>
+            </label>
+            <label class="slider-label" id="voiceVolWrap" hidden>
+              Voice
+              <input id="voiceVol" type="range" min="0" max="1" step="0.05" value="0.85">
+            </label>
+          </div>
+        </div>
 
-          <div class="tab-body" id="tab-file">
+        <!-- NEAT 2×2 CHOOSER (shown when nothing is playing or user taps "Change video") -->
+        <div id="chooser" class="chooser">
+          <label class="choice-card featured" title="Zero buffering, 100% original quality">
+            <span class="choice-icon">🎬</span>
+            <span class="choice-text">
+              <strong>Both Have the File</strong>
+              <span>Best 4K quality · Zero buffer</span>
+            </span>
+            <input type="file" id="fileLocal" accept="video/*" hidden>
+          </label>
+
+          <label class="choice-card" title="Only you have the movie downloaded">
+            <span class="choice-icon">📡</span>
+            <span class="choice-text">
+              <strong>Stream to Friend</strong>
+              <span>Only you need the file</span>
+            </span>
+            <input type="file" id="fileStream" accept="video/*" hidden>
+          </label>
+
+          <button id="btnLinkMode" class="choice-card" type="button">
+            <span class="choice-icon">▶</span>
+            <span class="choice-text">
+              <strong>YouTube / Link</strong>
+              <span>Paste URL · Auto ad-pause</span>
+            </span>
+          </button>
+
+          <button id="btnSiteMode" class="choice-card" type="button">
+            <span class="choice-icon">📺</span>
+            <span class="choice-text">
+              <strong>Cinejoy / Sites</strong>
+              <span>Share tab or APK / ext</span>
+            </span>
+          </button>
+        </div>
+
+        <!-- Drawer: Link / YouTube -->
+        <div id="linkDrawer" class="panel" hidden>
+          <div class="row">
+            <input id="url" type="url" placeholder="Paste YouTube, .mp4, .webm, or .m3u8 link">
+            <button id="load" class="primary">Play</button>
+            <button id="closeLinkDrawer" class="small ghost">Back</button>
+          </div>
+          <label class="toggle">
+            <input type="checkbox" id="autoPauseAd" checked>
+            Auto-pause when a friend gets a YouTube ad
+          </label>
+          <p id="linkWarn" class="hint warn" hidden></p>
+        </div>
+
+        <!-- Drawer: Cinejoy / Sites -->
+        <div id="siteDrawer" class="panel" hidden>
+          <div class="panel-head">
+            <strong style="font-size:13px">Watch Cinejoy / streaming sites</strong>
+            <button id="closeSiteDrawer" class="small ghost">Back</button>
+          </div>
+          <div class="row">
+            <button id="shareScreen" class="primary small">Share browser tab (Desktop)</button>
+            <button id="stopStreamScreen" class="danger small" hidden>Stop sharing</button>
+          </div>
+          <p id="screenWarn" class="hint warn" hidden></p>
+          <div class="ext-box">
+            <div><span class="hint">Invite (paste in APK or extension):</span> <code id="extInvite">—</code></div>
+            <button id="copyInviteExt" class="small primary">Copy</button>
+          </div>
+        </div>
+
+        <!-- Compact Active Media Bar (shown while playing/streaming) -->
+        <div id="activeBar" class="panel" hidden>
+          <div class="panel-head">
+            <span id="fileInfo" class="hint" style="color:var(--text);font-weight:600">Playing</span>
             <div class="row">
-              <label class="file-btn">
-                Pick movie
-                <input type="file" id="file" accept="video/*" hidden>
-              </label>
-              <label class="file-btn sec" title="Add .srt or .vtt subtitles">
+              <label class="file-btn" id="subBtnWrap">
                 + Subtitles
                 <input type="file" id="subFile" accept=".srt,.vtt,text/vtt" hidden>
               </label>
-              <button id="stopStreamFile" class="danger small" hidden>Stop stream</button>
-              <select id="streamQuality" title="P2P stream quality / smoothness">
-                <option value="smooth">Smooth / No buffer (1.2 Mbps)</option>
+              <select id="streamQuality" hidden title="Stream quality">
+                <option value="smooth">Smooth (1.2 Mbps)</option>
                 <option value="balanced" selected>Balanced (2.5 Mbps)</option>
-                <option value="high">High HD (4.5 Mbps)</option>
-                <option value="ultra">Ultra Max (8 Mbps)</option>
+                <option value="high">High (4.5 Mbps)</option>
+                <option value="ultra">Ultra (8 Mbps)</option>
               </select>
-            </div>
-            <label class="toggle">
-              <input type="checkbox" id="streamFileToggle">
-              Stream directly to friends (only <strong>you</strong> need the file downloaded)
-            </label>
-            <p id="fileInfo" class="hint" hidden></p>
-            <p id="matchBanner" class="hint ok" hidden></p>
-            <p id="fileWarn" class="hint warn" hidden></p>
-            <p class="hint">
-              <strong>Zero-buffer 4K quality (default):</strong> both pick the same downloaded file.
-              <strong>Only 1 person has it:</strong> check the box above (pick <em>Smooth / No buffer</em> on mobile data or <em>High/Ultra</em> on strong Wi-Fi).
-            </p>
-          </div>
-
-          <div class="tab-body" id="tab-link" hidden>
-            <div class="row">
-              <input id="url" type="url" placeholder="Paste YouTube, .mp4, .webm, or .m3u8 HLS link">
-              <button id="load" class="primary">Load for room</button>
-            </div>
-            <label class="toggle">
-              <input type="checkbox" id="autoPauseAd" checked>
-              Auto-pause room when a friend gets a YouTube ad
-            </label>
-            <p id="linkWarn" class="hint warn" hidden></p>
-            <p class="hint">
-              Gentle drift thresholds keep YouTube smooth without constant re-buffering. Desktop shortcuts: <code>Space</code> play/pause · <code>←/→</code> skip 10s · <code>M</code> mute · <code>F</code> fullscreen.
-            </p>
-          </div>
-
-          <div class="tab-body" id="tab-screen" hidden>
-            <div class="row">
-              <button id="shareScreen" class="primary">Share browser tab or window</button>
-              <button id="stopStreamScreen" class="danger" hidden>Stop sharing</button>
-            </div>
-            <p id="screenWarn" class="hint warn" hidden></p>
-            <p class="hint">
-              On desktop Chrome/Edge, pick the <strong>Tab</strong> running Cinejoy and check <strong>“Also share tab audio”</strong>. Your friend just opens the invite link—no extension or APK needed.
-            </p>
-          </div>
-
-          <div class="tab-body" id="tab-ext" hidden>
-            <p class="hint">
-              For native playback on <strong>Cinejoy</strong> or other streaming sites, use the <strong>Android APK</strong> (mobile) or the <strong>Chrome extension</strong> (desktop)—both sync with this exact room.
-            </p>
-            <div class="ext-box">
-              <div><span class="hint">Server:</span> <code id="extServer">—</code></div>
-              <button id="copyServer" class="small">Copy</button>
-            </div>
-            <div class="ext-box">
-              <div><span class="hint">Room code:</span> <code id="extRoom">—</code></div>
-              <button id="copyRoom" class="small">Copy</button>
-            </div>
-            <div class="ext-box">
-              <div><span class="hint">Invite link (paste in extension or APK):</span> <code id="extInvite">—</code></div>
-              <button id="copyInviteExt" class="small primary">Copy</button>
+              <button id="stopStreamFile" class="danger small" hidden>Stop stream</button>
+              <button id="changeVideoBtn" class="small ghost">Change video</button>
             </div>
           </div>
+          <p id="streamStats" class="hint" hidden></p>
+          <p id="matchBanner" class="hint ok" hidden></p>
+          <p id="fileWarn" class="hint warn" hidden></p>
         </div>
       </section>
 
