@@ -140,27 +140,87 @@
           </div>
         </div>
 
-        <!-- Built-in Voice Chat + Movie Loudness Boost + Ducking -->
+        <!-- Built-in Voice Chat + Movie Loudness Boost + Studio Mixer -->
         <div class="audio-bar">
           <div class="audio-group">
             <button id="voiceJoinBtn" class="small primary">🎙 Join Voice</button>
             <button id="voiceMuteBtn" class="small ghost" hidden>Mute</button>
+            <button id="voiceDeafenBtn" class="small ghost" hidden title="Mute your mic and all friends">Deafen</button>
             <button id="hpBtn" class="small ghost" hidden title="Toggle headphones badge">🎧</button>
             <button id="pttBtn" class="small ghost" hidden title="Hold to talk (or hold V)">Hold Talk</button>
-            <label class="toggle" id="pttToggleWrap" hidden><input type="checkbox" id="pttMode"> PTT</label>
-            <label class="toggle" id="duckToggleWrap" hidden><input type="checkbox" id="duckMode" checked> Duck</label>
           </div>
           <div class="audio-group">
-            <label class="toggle" title="Boost dialogue clarity on phone speakers"><input type="checkbox" id="vocalEq"> Clear Voice</label>
-            <label class="slider-label" title="Boost movie volume up to 250%">
+            <select id="audioPreset" class="small" title="Movie audio preset" style="min-height:32px;font-size:12px">
+              <option value="normal">Movie: Normal</option>
+              <option value="loud" selected>Movie: Loud &amp; Clear</option>
+              <option value="night">Movie: Night Mode</option>
+              <option value="cinema">Movie: Cinema Bass</option>
+            </select>
+            <label class="slider-label" title="Clean limiter-protected movie boost up to 350%">
               Boost
-              <input id="movieBoost" type="range" min="1" max="2.5" step="0.1" value="1">
-              <strong id="movieBoostVal">100%</strong>
+              <input id="movieBoost" type="range" min="1" max="3.5" step="0.1" value="1.2">
+              <strong id="movieBoostVal">120%</strong>
             </label>
-            <label class="slider-label" id="voiceVolWrap" hidden>
-              Voice
-              <input id="voiceVol" type="range" min="0" max="1" step="0.05" value="0.85">
-            </label>
+            <button id="mixerToggleBtn" class="small ghost" title="Open Voice & Audio Mixer">⚙ Audio</button>
+          </div>
+        </div>
+
+        <!-- Collapsible Voice & Audio Mixer -->
+        <div id="mixerDrawer" class="panel" hidden>
+          <div class="panel-head">
+            <strong style="font-size:13px">Voice &amp; Movie Audio Mixer</strong>
+            <button id="closeMixerBtn" class="small ghost">Close</button>
+          </div>
+          <div class="mixer-grid">
+            <div class="mixer-section">
+              <div class="mixer-title">Movie Audio</div>
+              <div class="mixer-row">
+                <span>Master Boost</span>
+                <input id="movieBoostMirror" type="range" min="1" max="3.5" step="0.1" value="1.2">
+                <strong id="movieBoostMirrorVal">120%</strong>
+              </div>
+              <label class="toggle"><input type="checkbox" id="vocalEq" checked> Dialogue Clarity (+6 dB @ 2.6 kHz)</label>
+              <label class="toggle"><input type="checkbox" id="duckMode" checked> Smooth duck movie when friend talks</label>
+              <div class="mixer-row">
+                <span>Duck Level</span>
+                <input id="duckLevel" type="range" min="0" max="1" step="0.05" value="0.55">
+                <strong id="duckLevelVal">55%</strong>
+              </div>
+              <div class="mixer-row" id="outDeviceRow" hidden>
+                <span>Output</span>
+                <select id="outDevice" style="flex:1;min-height:32px;font-size:12px"></select>
+              </div>
+            </div>
+
+            <div class="mixer-section">
+              <div class="mixer-title">Voice Chat Studio</div>
+              <div class="mixer-row">
+                <span>Friends Boost</span>
+                <input id="voiceVol" type="range" min="0" max="3" step="0.05" value="1.5">
+                <strong id="voiceVolVal">150%</strong>
+              </div>
+              <div class="mixer-row">
+                <span>My Mic Gain</span>
+                <input id="micGain" type="range" min="0" max="2.5" step="0.05" value="1.2">
+                <strong id="micGainVal">120%</strong>
+              </div>
+              <div class="mixer-row">
+                <span>Noise Gate</span>
+                <input id="micGate" type="range" min="0" max="40" step="1" value="8">
+                <strong id="micGateVal">8</strong>
+              </div>
+              <div class="mic-meter" title="Your live mic level (amber line = gate threshold)">
+                <div id="micMeterFill" class="mic-meter-fill"></div>
+                <div id="micGateMark" class="mic-gate-mark" style="left:20%"></div>
+              </div>
+              <div class="row" style="gap:10px">
+                <label class="toggle"><input type="checkbox" id="pttMode"> PTT (hold V)</label>
+                <label class="toggle"><input type="checkbox" id="optEcho" checked> Echo cancel</label>
+                <label class="toggle"><input type="checkbox" id="optNoise" checked> Noise suppress</label>
+                <label class="toggle"><input type="checkbox" id="optAgc"> Auto-gain</label>
+              </div>
+              <div id="perPeerVols" class="per-peer-vols"></div>
+            </div>
           </div>
         </div>
 

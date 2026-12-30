@@ -56,14 +56,25 @@
   let isSeekingSlider = false;
   let prevStatsBytes = 0, prevStatsAt = 0, prevLoss = 0, prevRecv = 0, lossStrikes = 0;
 
-  // Built-in WebRTC Voice + VAD + PTT + Movie Ducking + Vocal EQ + Per-peer Mute
-  let inVoice = false, voiceMuted = false, pttActive = false, myHeadphones = false, voiceStream = null;
-  const voicePCs = new Map(); // peerId -> { pc, pendingIce, audioEl, speaking }
+  // Built-in WebRTC Voice + VAD + PTT + Movie Ducking + Vocal EQ + Studio Mixer
+  let inVoice = false, voiceMuted = false, voiceDeafened = false, pttActive = false, myHeadphones = false;
+  let rawMicStream = null, voiceStream = null;
+  let micGainNode = null, micGateGain = null, micDestNode = null, micAnalyser = null, micBuf = null, micGateOpen = true;
+  let voiceMasterGain = 1.5, myMicGainVal = 1.2, myMicGateVal = 8, duckRatio = 0.55;
+  const voicePCs = new Map(); // peerId -> { pc, pendingIce, audioEl, gainNode, analyser, buf }
+  const peerVolumes = new Map(); // peerId -> 0..1.5
   const locallyMutedPeers = new Set();
   let vadTimer = null, activeSpeakers = new Set();
-  let audioCtx = null, movieGainLevel = 1, isDuckingNow = false;
-  const boostedEls = new WeakMap(); // videoEl -> { gain, highpass, presence }
+  let audioCtx = null, movieGainLevel = 1.2, isDuckingNow = false;
+  const boostedEls = new WeakMap(); // videoEl -> { gain, highpass, lowshelf, presence, comp, limiter }
   const pollEls = new Map(); // pollId -> DOM node
+
+  const MOVIE_PRESETS = {
+    normal: { hp: 10, bass: 0, presence: 0, threshold: -10, ratio: 1, knee: 0, makeup: 1 },
+    loud: { hp: 90, bass: 1.5, presence: 4.5, threshold: -24, ratio: 4, knee: 24, makeup: 1.35 },
+    night: { hp: 110, bass: 0, presence: 5.5, threshold: -34, ratio: 8, knee: 30, makeup: 1.6 },
+    cinema: { hp: 28, bass: 5.0, presence: 3.0, threshold: -20, ratio: 3, knee: 20, makeup: 1.25 }
+  };
 
   // Helpers
   const fmtTime = sec => {
@@ -247,40 +258,133 @@
     updateActiveControls();
   }
 
-  // ---------- Movie Boost & Auto-Ducking ----------
+  // ---------- Studio Movie Audio Chain (EQ + Compressor + 350% Boost + Brickwall Limiter) ----------
+
+  function ensureAudioCtx() {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return null;
+    if (!audioCtx) audioCtx = new Ctx();
+    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+    return audioCtx;
+  }
 
   function updateEffectiveGain() {
     if (!(player instanceof HTMLVideoElement)) return;
     const nodes = boostedEls.get(player);
-    if (!nodes) return;
-    const duck = $('duckMode')?.checked && isDuckingNow;
-    nodes.gain.gain.value = duck ? Math.min(movieGainLevel, 0.35) : movieGainLevel;
+    if (!nodes || !audioCtx) return;
+    const preset = MOVIE_PRESETS[$('audioPreset')?.value] || MOVIE_PRESETS.loud;
     const vocalOn = !!$('vocalEq')?.checked;
-    nodes.highpass.frequency.value = vocalOn ? 115 : 10;
-    nodes.presence.gain.value = vocalOn ? 6 : 0;
+    const duck = $('duckMode')?.checked && isDuckingNow;
+    const baseGain = movieGainLevel * preset.makeup;
+    const targetGain = duck ? baseGain * duckRatio : baseGain;
+
+    // Smooth volume ramp so ducking & boosts never pop or jar the ear.
+    const now = audioCtx.currentTime;
+    nodes.gain.gain.cancelScheduledValues(now);
+    nodes.gain.gain.setTargetAtTime(targetGain, now, duck ? 0.08 : 0.25);
+
+    nodes.highpass.frequency.setTargetAtTime(vocalOn ? Math.max(115, preset.hp) : preset.hp, now, 0.05);
+    nodes.lowshelf.gain.setTargetAtTime(preset.bass, now, 0.05);
+    nodes.presence.gain.setTargetAtTime(vocalOn ? Math.max(5.5, preset.presence) : preset.presence, now, 0.05);
+    nodes.comp.threshold.setTargetAtTime(preset.threshold, now, 0.05);
+    nodes.comp.ratio.setTargetAtTime(preset.ratio, now, 0.05);
+    nodes.comp.knee.setTargetAtTime(preset.knee, now, 0.05);
   }
+
   function applyMovieBoost(videoEl) {
     if (!(videoEl instanceof HTMLVideoElement)) return;
-    const vocalOn = !!$('vocalEq')?.checked;
-    if (movieGainLevel <= 1.01 && !isDuckingNow && !vocalOn && !boostedEls.has(videoEl)) return;
     try {
-      const Ctx = window.AudioContext || window.webkitAudioContext;
-      if (!Ctx) return;
-      if (!audioCtx) audioCtx = new Ctx();
-      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      const ctx = ensureAudioCtx();
+      if (!ctx) return;
       let nodes = boostedEls.get(videoEl);
       if (!nodes) {
-        const src = audioCtx.createMediaElementSource(videoEl);
-        const highpass = audioCtx.createBiquadFilter();
-        highpass.type = 'highpass'; highpass.frequency.value = 10;
-        const presence = audioCtx.createBiquadFilter();
-        presence.type = 'peaking'; presence.frequency.value = 2600; presence.Q.value = 1.1; presence.gain.value = 0;
-        const gain = audioCtx.createGain();
-        src.connect(highpass); highpass.connect(presence); presence.connect(gain); gain.connect(audioCtx.destination);
-        nodes = { gain, highpass, presence };
+        const src = ctx.createMediaElementSource(videoEl);
+        const highpass = ctx.createBiquadFilter();
+        highpass.type = 'highpass'; highpass.frequency.value = 90;
+        const lowshelf = ctx.createBiquadFilter();
+        lowshelf.type = 'lowshelf'; lowshelf.frequency.value = 115; lowshelf.gain.value = 0;
+        const presence = ctx.createBiquadFilter();
+        presence.type = 'peaking'; presence.frequency.value = 2600; presence.Q.value = 1.05; presence.gain.value = 4;
+
+        // Soft loudness compressor (lifts whispers, tames explosions)
+        const comp = ctx.createDynamicsCompressor();
+        comp.threshold.value = -24; comp.ratio.value = 4; comp.knee.value = 24; comp.attack.value = 0.01; comp.release.value = 0.2;
+
+        const gain = ctx.createGain();
+        gain.gain.value = movieGainLevel;
+
+        // Brickwall safety limiter prevents harsh digital clipping above 0 dBFS!
+        const limiter = ctx.createDynamicsCompressor();
+        limiter.threshold.value = -1; limiter.ratio.value = 20; limiter.knee.value = 0; limiter.attack.value = 0.003; limiter.release.value = 0.08;
+
+        src.connect(highpass);
+        highpass.connect(lowshelf);
+        lowshelf.connect(presence);
+        presence.connect(comp);
+        comp.connect(gain);
+        gain.connect(limiter);
+        limiter.connect(ctx.destination);
+
+        nodes = { gain, highpass, lowshelf, presence, comp, limiter };
         boostedEls.set(videoEl, nodes);
       }
       updateEffectiveGain();
+    } catch {}
+  }
+
+  function applyVoiceOutputGain(peerId) {
+    const entry = voicePCs.get(peerId);
+    if (!entry) return;
+    const isMuted = voiceDeafened || locallyMutedPeers.has(peerId);
+    const pVol = peerVolumes.has(peerId) ? peerVolumes.get(peerId) : 1;
+    const target = isMuted ? 0 : voiceMasterGain * pVol;
+    if (entry.gainNode && audioCtx) {
+      entry.gainNode.gain.setTargetAtTime(target, audioCtx.currentTime, 0.04);
+      if (entry.audioEl) entry.audioEl.muted = true; // Audio plays through Web Audio boost chain!
+    } else if (entry.audioEl) {
+      entry.audioEl.muted = isMuted;
+      entry.audioEl.volume = Math.min(1, target);
+    }
+  }
+
+  function renderPerPeerVols() {
+    const box = $('perPeerVols');
+    if (!box) return;
+    box.replaceChildren();
+    for (const p of peers) {
+      if (p.id === myId || !p.inVoice) continue;
+      const cur = peerVolumes.has(p.id) ? peerVolumes.get(p.id) : 1;
+      const row = document.createElement('div'); row.className = 'mixer-row';
+      const lbl = document.createElement('span'); lbl.textContent = p.name;
+      const slider = document.createElement('input');
+      slider.type = 'range'; slider.min = '0'; slider.max = '1.5'; slider.step = '0.05'; slider.value = String(cur);
+      const val = document.createElement('strong'); val.textContent = `${Math.round(cur * 100)}%`;
+      slider.oninput = () => {
+        const v = Number(slider.value);
+        peerVolumes.set(p.id, v);
+        val.textContent = `${Math.round(v * 100)}%`;
+        applyVoiceOutputGain(p.id);
+      };
+      row.append(lbl, slider, val);
+      box.append(row);
+    }
+  }
+
+  async function populateOutputDevices() {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const devs = await navigator.mediaDevices.enumerateDevices();
+      const outs = devs.filter(d => d.kind === 'audiooutput' && d.deviceId);
+      const sel = $('outDevice');
+      if (outs.length > 1 && typeof HTMLMediaElement.prototype.setSinkId === 'function') {
+        sel.replaceChildren();
+        for (const d of outs) {
+          const opt = document.createElement('option');
+          opt.value = d.deviceId; opt.textContent = d.label || 'Audio output';
+          sel.append(opt);
+        }
+        $('outDeviceRow').hidden = false;
+      }
     } catch {}
   }
 
@@ -450,7 +554,7 @@
           mb.title = lm ? `Unmute ${p.name} for you` : `Mute ${p.name} for you`;
           mb.onclick = () => {
             if (locallyMutedPeers.has(p.id)) locallyMutedPeers.delete(p.id); else locallyMutedPeers.add(p.id);
-            const vp = voicePCs.get(p.id); if (vp?.audioEl) vp.audioEl.muted = locallyMutedPeers.has(p.id);
+            applyVoiceOutputGain(p.id);
             renderPeers();
           };
           chip.append(mb);
@@ -1004,15 +1108,33 @@
     }
   }
 
-  // ---------- Voice Chat + Voice Activity Glow + PTT + Auto-Ducking ----------
+  // ---------- Voice Chat Studio (48kHz + 96kbps Opus + Noise Gate + Compressor + 300% Boost) ----------
 
   function applyMicEnabled() {
     if (!voiceStream) return;
     const pttOn = $('pttMode').checked;
-    const shouldTransmit = !voiceMuted && (!pttOn || pttActive);
+    const shouldTransmit = !voiceMuted && !voiceDeafened && (!pttOn || pttActive);
     for (const t of voiceStream.getAudioTracks()) t.enabled = shouldTransmit;
+    if (micGainNode && audioCtx) {
+      const target = shouldTransmit && micGateOpen ? myMicGainVal : 0;
+      micGainNode.gain.setTargetAtTime(target, audioCtx.currentTime, 0.025);
+    }
     $('voiceMuteBtn').textContent = voiceMuted ? 'Unmute' : 'Mute';
     $('voiceMuteBtn').classList.toggle('active', voiceMuted);
+    $('voiceDeafenBtn').textContent = voiceDeafened ? 'Undeafen' : 'Deafen';
+    $('voiceDeafenBtn').classList.toggle('active', voiceDeafened);
+  }
+
+  function boostVoiceSenderBitrate(pc) {
+    try {
+      for (const s of pc.getSenders()) {
+        if (s.track?.kind !== 'audio') continue;
+        const p = s.getParameters();
+        if (!p.encodings || !p.encodings.length) continue;
+        p.encodings[0].maxBitrate = 96000; // 3x sharper than default 32 kbps speech
+        s.setParameters(p).catch(() => {});
+      }
+    } catch {}
   }
 
   function startVadLoop() {
@@ -1022,76 +1144,169 @@
       let someoneElseTalking = false;
       activeSpeakers.clear();
       try {
-        const Ctx = window.AudioContext || window.webkitAudioContext;
-        if (!Ctx) return;
-        if (!audioCtx) audioCtx = new Ctx();
-        const checkStream = (stream, id, store) => {
-          if (!stream) return false;
-          if (!store.analyser) {
-            const src = audioCtx.createMediaStreamSource(stream);
-            const an = audioCtx.createAnalyser(); an.fftSize = 256;
-            src.connect(an);
-            store.analyser = an; store.buf = new Uint8Array(an.frequencyBinCount);
+        const ctx = ensureAudioCtx();
+        if (!ctx) return;
+
+        // Local mic level meter + software Noise Gate
+        if (micAnalyser && micBuf) {
+          micAnalyser.getByteFrequencyData(micBuf);
+          let sum = 0; for (let i = 0; i < micBuf.length; i++) sum += micBuf[i];
+          const avg = sum / micBuf.length;
+          const pct = Math.min(100, Math.round((avg / 40) * 100));
+          $('micMeterFill').style.width = `${pct}%`;
+          const openNow = avg >= myMicGateVal;
+          micGateOpen = openNow;
+          const pttOn = $('pttMode').checked;
+          if (!voiceMuted && !voiceDeafened && (!pttOn || pttActive)) {
+            if (micGainNode) micGainNode.gain.setTargetAtTime(openNow ? myMicGainVal : 0, ctx.currentTime, 0.03);
+            if (openNow && avg > 14) activeSpeakers.add(myId);
           }
-          store.analyser.getByteFrequencyData(store.buf);
-          let sum = 0; for (let i = 0; i < store.buf.length; i++) sum += store.buf[i];
-          const avg = sum / store.buf.length;
-          if (avg > 18) { activeSpeakers.add(id); return true; }
-          return false;
-        };
-        if (voiceStream && !voiceMuted && (!$('pttMode').checked || pttActive)) checkStream(voiceStream, myId, startVadLoop._local ||= {});
+          $('micMeterFill').style.background = openNow ? 'var(--good)' : 'var(--muted)';
+        }
+
+        // Remote friend VAD (triggers smooth movie auto-ducking & avatar glow!)
         for (const [pid, e] of voicePCs.entries()) {
-          if (e.audioEl?.srcObject && checkStream(e.audioEl.srcObject, pid, e)) someoneElseTalking = true;
+          if (e.analyser && e.buf && !locallyMutedPeers.has(pid) && !voiceDeafened) {
+            e.analyser.getByteFrequencyData(e.buf);
+            let sum = 0; for (let i = 0; i < e.buf.length; i++) sum += e.buf[i];
+            const avg = sum / e.buf.length;
+            if (avg > 16) { activeSpeakers.add(pid); someoneElseTalking = true; }
+          }
         }
       } catch {}
       isDuckingNow = someoneElseTalking;
       updateEffectiveGain();
       renderPeers();
-    }, 180);
+    }, 100);
   }
 
   function closeVoicePeer(id) {
     const e = voicePCs.get(id); if (!e) return;
-    try { e.pc.close(); } catch {} e.audioEl?.remove(); voicePCs.delete(id);
+    try { e.pc.close(); } catch {}
+    e.audioEl?.remove();
+    voicePCs.delete(id);
+    renderPerPeerVols();
   }
+
   function leaveVoice() {
-    if (!inVoice && !voiceStream) return;
-    inVoice = false; voiceMuted = false; pttActive = false; isDuckingNow = false; activeSpeakers.clear();
+    if (!inVoice && !voiceStream && !rawMicStream) return;
+    inVoice = false; voiceMuted = false; voiceDeafened = false; pttActive = false; isDuckingNow = false; activeSpeakers.clear();
     clearInterval(vadTimer); updateEffectiveGain();
     for (const id of [...voicePCs.keys()]) closeVoicePeer(id);
-    if (voiceStream) { for (const t of voiceStream.getTracks()) { try { t.stop(); } catch {} } voiceStream = null; }
-    startVadLoop._local = null;
+    for (const s of [rawMicStream, voiceStream]) {
+      if (s) for (const t of s.getTracks()) { try { t.stop(); } catch {} }
+    }
+    rawMicStream = null; voiceStream = null;
+    micGainNode = null; micGateGain = null; micDestNode = null; micAnalyser = null; micBuf = null;
+    $('micMeterFill').style.width = '0%';
     send({ t: 'voice-state', inVoice: false, muted: false });
     $('voiceJoinBtn').textContent = '🎙 Join Voice'; $('voiceJoinBtn').classList.add('primary'); $('voiceJoinBtn').classList.remove('danger');
-    $('voiceMuteBtn').hidden = true; $('hpBtn').hidden = true; $('pttBtn').hidden = true; $('pttToggleWrap').hidden = true; $('duckToggleWrap').hidden = true; $('voiceVolWrap').hidden = true;
+    $('voiceMuteBtn').hidden = true; $('voiceDeafenBtn').hidden = true; $('hpBtn').hidden = true; $('pttBtn').hidden = true;
+    renderPerPeerVols();
   }
+
   async function toggleVoice() {
     if (inVoice) return leaveVoice();
     if (!navigator.mediaDevices?.getUserMedia) return toast('Microphone requires HTTPS (or localhost).');
     await refreshIce();
-    try { voiceStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false } }); }
-    catch (err) { toast(err?.name === 'NotAllowedError' ? 'Mic permission denied.' : `Mic error: ${err.message}`); return; }
-    inVoice = true; voiceMuted = false; pttActive = false;
+    try {
+      rawMicStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          sampleRate: 48000,
+          channelCount: 1,
+          echoCancellation: !!$('optEcho')?.checked,
+          noiseSuppression: !!$('optNoise')?.checked,
+          autoGainControl: !!$('optAgc')?.checked
+        }
+      });
+    } catch (err) {
+      toast(err?.name === 'NotAllowedError' ? 'Mic permission denied.' : `Mic error: ${err.message}`);
+      return;
+    }
+
+    // Build processed mic transmit chain: highpass -> compressor -> gain/gate -> WebRTC
+    const ctx = ensureAudioCtx();
+    if (ctx) {
+      try {
+        const src = ctx.createMediaStreamSource(rawMicStream);
+        const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 80;
+        const comp = ctx.createDynamicsCompressor();
+        comp.threshold.value = -22; comp.ratio.value = 3.5; comp.knee.value = 20; comp.attack.value = 0.006; comp.release.value = 0.15;
+        micGainNode = ctx.createGain(); micGainNode.gain.value = myMicGainVal;
+        micAnalyser = ctx.createAnalyser(); micAnalyser.fftSize = 256;
+        micBuf = new Uint8Array(micAnalyser.frequencyBinCount);
+        micDestNode = ctx.createMediaStreamDestination();
+        src.connect(hp);
+        hp.connect(comp);
+        comp.connect(micAnalyser);
+        comp.connect(micGainNode);
+        micGainNode.connect(micDestNode);
+        voiceStream = micDestNode.stream;
+      } catch {
+        voiceStream = rawMicStream;
+      }
+    } else {
+      voiceStream = rawMicStream;
+    }
+
+    inVoice = true; voiceMuted = false; voiceDeafened = false; pttActive = false;
     $('voiceJoinBtn').textContent = 'Leave Voice'; $('voiceJoinBtn').classList.remove('primary'); $('voiceJoinBtn').classList.add('danger');
-    $('voiceMuteBtn').hidden = false; $('hpBtn').hidden = false; $('pttToggleWrap').hidden = false; $('duckToggleWrap').hidden = false; $('voiceVolWrap').hidden = false;
+    $('voiceMuteBtn').hidden = false; $('voiceDeafenBtn').hidden = false; $('hpBtn').hidden = false;
     $('pttBtn').hidden = !$('pttMode').checked;
-    applyMicEnabled(); startVadLoop();
+    applyMicEnabled(); startVadLoop(); populateOutputDevices(); renderPerPeerVols();
     send({ t: 'voice-state', inVoice: true, muted: false, headphones: myHeadphones });
     for (const p of peers) if (p.id !== myId && p.inVoice) maybeVoicePC(p.id, myId < p.id);
   }
+
   async function maybeVoicePC(targetId, offerer) {
     if (!inVoice || !voiceStream || targetId === myId) return;
     if (voicePCs.has(targetId) && offerer) return;
     closeVoicePeer(targetId);
     const pc = new RTCPeerConnection({ iceServers });
-    const audioEl = document.createElement('audio'); audioEl.autoplay = true; audioEl.playsInline = true; audioEl.volume = Number($('voiceVol').value) || 0.85;
+    const audioEl = document.createElement('audio'); audioEl.autoplay = true; audioEl.playsInline = true;
     $('audioSink').append(audioEl);
-    const entry = { pc, pendingIce: [], audioEl }; voicePCs.set(targetId, entry);
+    const entry = { pc, pendingIce: [], audioEl, gainNode: null, analyser: null, buf: null };
+    voicePCs.set(targetId, entry);
+
     for (const t of voiceStream.getTracks()) pc.addTrack(t, voiceStream);
-    pc.ontrack = e => { audioEl.srcObject = e.streams[0] || new MediaStream([e.track]); audioEl.play().catch(() => {}); };
+
+    pc.ontrack = e => {
+      const stream = e.streams[0] || new MediaStream([e.track]);
+      audioEl.srcObject = stream;
+      audioEl.play().catch(() => {});
+
+      // Route friend's voice through clarity EQ + compressor + 300% boost!
+      const ctx = ensureAudioCtx();
+      if (ctx) {
+        try {
+          const src = ctx.createMediaStreamSource(stream);
+          const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 85;
+          const clarity = ctx.createBiquadFilter(); clarity.type = 'peaking'; clarity.frequency.value = 2800; clarity.Q.value = 1; clarity.gain.value = 3;
+          const comp = ctx.createDynamicsCompressor();
+          comp.threshold.value = -24; comp.ratio.value = 4; comp.knee.value = 24; comp.attack.value = 0.008; comp.release.value = 0.16;
+          const an = ctx.createAnalyser(); an.fftSize = 256;
+          const gainNode = ctx.createGain(); gainNode.gain.value = voiceMasterGain;
+          src.connect(hp); hp.connect(clarity); clarity.connect(comp); comp.connect(an); comp.connect(gainNode); gainNode.connect(ctx.destination);
+          entry.gainNode = gainNode; entry.analyser = an; entry.buf = new Uint8Array(an.frequencyBinCount);
+          audioEl.muted = true; // Avoid double playback!
+        } catch {}
+      }
+      applyVoiceOutputGain(targetId);
+      renderPerPeerVols();
+    };
+
     pc.onicecandidate = e => { if (e.candidate) send({ t: 'voice-signal', to: targetId, data: { type: 'ice', candidate: e.candidate } }); };
-    pc.onconnectionstatechange = () => { if (['failed', 'closed'].includes(pc.connectionState) && voicePCs.get(targetId)?.pc === pc) closeVoicePeer(targetId); };
-    if (offerer) { try { const o = await pc.createOffer(); await pc.setLocalDescription(o); send({ t: 'voice-signal', to: targetId, data: { type: 'offer', sdp: pc.localDescription } }); } catch {} }
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'connected') boostVoiceSenderBitrate(pc);
+      else if (['failed', 'closed'].includes(pc.connectionState) && voicePCs.get(targetId)?.pc === pc) closeVoicePeer(targetId);
+    };
+    if (offerer) {
+      try {
+        const o = await pc.createOffer();
+        await pc.setLocalDescription(o);
+        send({ t: 'voice-signal', to: targetId, data: { type: 'offer', sdp: pc.localDescription } });
+      } catch {}
+    }
     return entry;
   }
   async function handleVoiceSignal(msg) {
@@ -1497,16 +1712,69 @@
   };
   $('queueNextBtn').onclick = () => send({ t: 'queue-next' });
 
-  // Voice, PTT, Boost
+  // Voice, Deafen, Mixer, Presets, Mic Gain, Gate, Ducking, Boost
   $('voiceJoinBtn').onclick = toggleVoice;
-  $('voiceMuteBtn').onclick = () => { voiceMuted = !voiceMuted; applyMicEnabled(); send({ t: 'voice-state', inVoice: true, muted: voiceMuted }); };
+  $('voiceMuteBtn').onclick = () => { voiceMuted = !voiceMuted; applyMicEnabled(); send({ t: 'voice-state', inVoice: true, muted: voiceMuted, headphones: myHeadphones }); };
+  $('voiceDeafenBtn').onclick = () => {
+    voiceDeafened = !voiceDeafened;
+    applyMicEnabled();
+    for (const id of voicePCs.keys()) applyVoiceOutputGain(id);
+    toast(voiceDeafened ? 'Deafened (mic + friends muted)' : 'Audio restored');
+  };
+  $('mixerToggleBtn').onclick = () => { $('mixerDrawer').hidden = !$('mixerDrawer').hidden; if (!$('mixerDrawer').hidden) { populateOutputDevices(); renderPerPeerVols(); } };
+  $('closeMixerBtn').onclick = () => { $('mixerDrawer').hidden = true; };
+
   $('pttMode').onchange = () => { $('pttBtn').hidden = !$('pttMode').checked || !inVoice; pttActive = false; applyMicEnabled(); };
   const setPtt = on => { pttActive = on; $('pttBtn').classList.toggle('ptt-holding', on); applyMicEnabled(); };
   $('pttBtn').addEventListener('pointerdown', () => setPtt(true));
   $('pttBtn').addEventListener('pointerup', () => setPtt(false));
   $('pttBtn').addEventListener('pointerleave', () => setPtt(false));
-  $('voiceVol').oninput = () => { for (const e of voicePCs.values()) if (e.audioEl) e.audioEl.volume = Number($('voiceVol').value); };
-  $('movieBoost').oninput = () => { movieGainLevel = Number($('movieBoost').value) || 1; $('movieBoostVal').textContent = `${Math.round(movieGainLevel * 100)}%`; if (player instanceof HTMLVideoElement) applyMovieBoost(player); };
+
+  const setMovieBoostVal = raw => {
+    movieGainLevel = Number(raw) || 1;
+    const pct = `${Math.round(movieGainLevel * 100)}%`;
+    $('movieBoost').value = String(movieGainLevel);
+    $('movieBoostMirror').value = String(movieGainLevel);
+    $('movieBoostVal').textContent = pct;
+    $('movieBoostMirrorVal').textContent = pct;
+    if (player instanceof HTMLVideoElement) applyMovieBoost(player);
+  };
+  $('movieBoost').oninput = e => setMovieBoostVal(e.target.value);
+  $('movieBoostMirror').oninput = e => setMovieBoostVal(e.target.value);
+
+  $('audioPreset').onchange = () => {
+    if (player instanceof HTMLVideoElement) applyMovieBoost(player);
+    updateEffectiveGain();
+    toast(`Movie audio: ${$('audioPreset').selectedOptions[0].textContent}`);
+  };
+  $('duckLevel').oninput = () => {
+    duckRatio = Number($('duckLevel').value);
+    $('duckLevelVal').textContent = `${Math.round(duckRatio * 100)}%`;
+    updateEffectiveGain();
+  };
+  $('duckMode').onchange = updateEffectiveGain;
+
+  $('voiceVol').oninput = () => {
+    voiceMasterGain = Number($('voiceVol').value);
+    $('voiceVolVal').textContent = `${Math.round(voiceMasterGain * 100)}%`;
+    for (const id of voicePCs.keys()) applyVoiceOutputGain(id);
+  };
+  $('micGain').oninput = () => {
+    myMicGainVal = Number($('micGain').value);
+    $('micGainVal').textContent = `${Math.round(myMicGainVal * 100)}%`;
+    applyMicEnabled();
+  };
+  $('micGate').oninput = () => {
+    myMicGateVal = Number($('micGate').value);
+    $('micGateVal').textContent = String(myMicGateVal);
+    $('micGateMark').style.left = `${Math.min(100, (myMicGateVal / 40) * 100)}%`;
+  };
+  $('outDevice').onchange = () => {
+    const sinkId = $('outDevice').value;
+    if (player instanceof HTMLVideoElement && typeof player.setSinkId === 'function') player.setSinkId(sinkId).catch(() => {});
+    for (const e of voicePCs.values()) if (e.audioEl && typeof e.audioEl.setSinkId === 'function') e.audioEl.setSinkId(sinkId).catch(() => {});
+    toast('Audio output switched');
+  };
 
   // Viewer remote controls
   $('tapBtn').onclick = () => { $('tapOverlay').hidden = true; if (mode === 'stream-viewer' && viewerVideoEl) viewerVideoEl.play().catch(() => { $('tapOverlay').hidden = false; }); else if (player) player.play?.().then(() => sync?.resync()).catch(() => { $('tapOverlay').hidden = false; }); };
