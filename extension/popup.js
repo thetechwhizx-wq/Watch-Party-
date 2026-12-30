@@ -104,6 +104,7 @@ $('invite').addEventListener('input', () => {
 
       btn.onclick = async () => {
         const cfg = Object.fromEntries(keys.map(k => [k, $(k).value.trim()]));
+        const password = $('password')?.value || '';
         if (!cfg.server || !cfg.room) {
           $('status').textContent = 'Enter your server URL and room code (or paste an invite link).';
           return;
@@ -117,7 +118,7 @@ $('invite').addEventListener('input', () => {
           target: { tabId: tab.id, frameIds: [info.frameId] },
           files: ['sync.js', 'content.js']
         });
-        await chrome.tabs.sendMessage(tab.id, { ...cfg, index: info.index }, { frameId: info.frameId });
+        await chrome.tabs.sendMessage(tab.id, { ...cfg, password, index: info.index }, { frameId: info.frameId });
         $('status').textContent = `Synced to room "${cfg.room}". Look for the overlay pill on the video.`;
         $('disconnect').hidden = false;
       };

@@ -17,9 +17,17 @@ const STATIC_FILES = new Map([
   ['/styles.css', { rel: 'web/styles.css', type: 'text/css; charset=utf-8' }],
   ['/app.js', { rel: 'web/app.js', type: 'text/javascript; charset=utf-8' }],
   ['/manifest.json', { rel: 'web/manifest.json', type: 'application/manifest+json; charset=utf-8' }],
+  ['/sw.js', { rel: 'web/sw.js', type: 'text/javascript; charset=utf-8', sw: true }],
   ['/icon.svg', { rel: 'web/icon.svg', type: 'image/svg+xml' }],
   ['/sync.js', { rel: 'extension/sync.js', type: 'text/javascript; charset=utf-8' }]
 ]);
+
+const SEC_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'X-Frame-Options': 'DENY'
+};
+const PERSIST_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
 const rooms = new Map();
 const persistedRooms = new Map(); // code -> { queue, watchlist, polls, chatHistory, updatedAt }
@@ -31,8 +39,11 @@ function loadStore() {
     if (!fs.existsSync(STORE_FILE)) return;
     const raw = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
     if (raw && typeof raw === 'object') {
+      const cutoff = Date.now() - PERSIST_TTL_MS;
       for (const [code, data] of Object.entries(raw)) {
-        if (data && typeof data === 'object') persistedRooms.set(code, data);
+        if (data && typeof data === 'object' && (!data.updatedAt || data.updatedAt >= cutoff)) {
+          persistedRooms.set(code, data);
+        }
       }
     }
   } catch (err) {
@@ -56,8 +67,10 @@ function flushStore() {
         updatedAt: Date.now()
       });
     }
-    // Keep at most 100 most recent rooms to bound disk usage
+    // Keep at most 100 most recent rooms within the 30-day TTL to bound disk usage
+    const cutoff = Date.now() - PERSIST_TTL_MS;
     const entries = [...persistedRooms.entries()]
+      .filter(([, v]) => !v.updatedAt || v.updatedAt >= cutoff)
       .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0))
       .slice(0, 100);
     const obj = Object.fromEntries(entries);
@@ -257,26 +270,26 @@ const server = http.createServer((req, res) => {
       if (process.env.TURN_CREDENTIAL) turn.credential = process.env.TURN_CREDENTIAL;
       iceServers.push(turn);
     }
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     return res.end(JSON.stringify({ iceServers }));
   }
 
   if (pathname === '/health') {
     let totalPeers = 0;
     for (const r of rooms.values()) totalPeers += r.peers.size;
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     return res.end(JSON.stringify({ status: 'ok', service: 'watch-party-server', rooms: rooms.size, peers: totalPeers, time: Date.now() }));
   }
 
   const entry = STATIC_FILES.get(pathname);
   if (!entry) {
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.writeHead(404, { ...SEC_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end('Not found');
   }
 
   const filePath = path.resolve(ROOT_DIR, entry.rel);
   if (!filePath.startsWith(ROOT_DIR + path.sep) || !fs.existsSync(filePath)) {
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.writeHead(404, { ...SEC_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end('File not found');
   }
 
@@ -288,15 +301,16 @@ const server = http.createServer((req, res) => {
         let html = fs.readFileSync(filePath, 'utf8');
         const safeRoom = escapeHtml(roomParam);
         html = html
-          .replace(/content="Watch Party"/g, `content="Watch Party — Room ${safeRoom}"`)
-          .replace(/<title>Watch Party<\/title>/, `<title>Watch Party — Room ${safeRoom}</title>`);
-        res.writeHead(200, { 'Content-Type': entry.type, 'Cache-Control': 'no-cache' });
+          .replace(/content="Watch Party"/g, () => `content="Watch Party — Room ${safeRoom}"`)
+          .replace(/<title>Watch Party<\/title>/, () => `<title>Watch Party — Room ${safeRoom}</title>`);
+        res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': entry.type, 'Cache-Control': 'no-cache' });
         return res.end(html);
       } catch {}
     }
   }
 
-  res.writeHead(200, { 'Content-Type': entry.type, 'Cache-Control': 'no-cache' });
+  const extra = entry.sw ? { 'Service-Worker-Allowed': '/' } : {};
+  res.writeHead(200, { ...SEC_HEADERS, ...extra, 'Content-Type': entry.type, 'Cache-Control': 'no-cache' });
   fs.createReadStream(filePath).pipe(res);
 });
 
@@ -322,8 +336,8 @@ wss.on('connection', ws => {
   let peer = null;
   let closed = false;
 
-  const counts = { general: 0, signal: 0, ctl: 0 };
-  const resetTimer = setInterval(() => { counts.general = 0; counts.signal = 0; counts.ctl = 0; }, 1000);
+  const counts = { general: 0, chat: 0, signal: 0, ctl: 0 };
+  const resetTimer = setInterval(() => { counts.general = 0; counts.chat = 0; counts.signal = 0; counts.ctl = 0; }, 1000);
 
   ws.on('message', raw => {
     let message;
@@ -332,7 +346,7 @@ wss.on('connection', ws => {
     const type = message.t;
 
     if (type === 'ping') {
-      if (++counts.general > 40) return;
+      if (++counts.general > 60) return;
       return send(ws, { t: 'pong', c: message.c, s: Date.now() });
     }
 
@@ -410,8 +424,11 @@ wss.on('connection', ws => {
 
     if (!room || !peer) return;
 
+    // Unified general burst limit (keeps normal bursts working while blocking floods).
+    const isHighRate = type === 'signal' || type === 'voice-signal' || type === 'xfer-signal' || type === 'ctl' || type === 'stream-status' || type === 'host-ctl' || type === 'stream-request';
+    if (!isHighRate && ++counts.general > 80) return;
+
     if (type === 'rename') {
-      if (++counts.general > 10) return;
       const nextName = clean(message.name, 28).trim();
       if (!nextName) return;
       peer.name = nextName;
@@ -421,7 +438,6 @@ wss.on('connection', ws => {
     }
 
     if (type === 'room-settings') {
-      if (++counts.general > 60) return;
       if (room.hostId !== peerId) return;
       if (typeof message.lockControls === 'boolean') room.lockControls = message.lockControls;
       if (typeof message.autoPauseBuffer === 'boolean') room.autoPauseBuffer = message.autoPauseBuffer;
@@ -432,7 +448,6 @@ wss.on('connection', ws => {
     }
 
     if (type === 'kick') {
-      if (++counts.general > 60) return;
       if (room.hostId !== peerId) return;
       const targetId = clean(message.targetId, 32);
       if (!targetId || targetId === peerId) return;
@@ -445,8 +460,16 @@ wss.on('connection', ws => {
       return;
     }
 
+    if (type === 'chat-clear') {
+      if (room.hostId !== peerId) return;
+      room.chatHistory = [];
+      scheduleSave();
+      broadcast(room, { t: 'chat-clear', byName: peer.name });
+      return;
+    }
+
     if (type === 'chat') {
-      if (++counts.general > 20) return;
+      if (++counts.chat > 15) return;
       const text = clean(message.text, 400).trim();
       if (!text) return;
       const payload = { t: 'chat', from: peerId, name: peer.name, text, at: Date.now() };
@@ -457,7 +480,6 @@ wss.on('connection', ws => {
 
     // Quick "What to Watch?" Polls
     if (type === 'poll-create') {
-      if (++counts.general > 30) return;
       const question = clean(message.question, 140).trim();
       const rawOpts = Array.isArray(message.options) ? message.options : [];
       const options = rawOpts.map(o => clean(o, 60).trim()).filter(Boolean).slice(0, 4);
@@ -471,7 +493,6 @@ wss.on('connection', ws => {
     }
 
     if (type === 'poll-vote') {
-      if (++counts.general > 20) return;
       const poll = room.polls.find(p => p.id === clean(message.pollId, 16));
       const idx = Number(message.optionIdx);
       if (!poll || !Number.isInteger(idx) || idx < 0 || idx >= poll.options.length) return;
@@ -484,7 +505,6 @@ wss.on('connection', ws => {
 
     // Shared Watchlist ("Watch Later")
     if (type === 'watchlist-add') {
-      if (++counts.general > 15) return;
       const title = clean(message.title, 100).trim();
       const url = cleanUrl(message.url);
       if (!title && !url) return;
@@ -496,7 +516,6 @@ wss.on('connection', ws => {
     }
 
     if (type === 'watchlist-toggle') {
-      if (++counts.general > 20) return;
       const item = room.watchlist.find(w => w.id === clean(message.id, 16));
       if (!item) return;
       item.watched = !item.watched;
@@ -506,7 +525,6 @@ wss.on('connection', ws => {
     }
 
     if (type === 'watchlist-remove') {
-      if (++counts.general > 20) return;
       room.watchlist = room.watchlist.filter(w => w.id !== clean(message.id, 16));
       scheduleSave();
       broadcast(room, { t: 'watchlist', watchlist: room.watchlist });
@@ -514,7 +532,6 @@ wss.on('connection', ws => {
     }
 
     if (type === 'video') {
-      if (++counts.general > 20) return;
       if (!canControl(room, peerId)) return;
       const url = cleanUrl(message.url);
       if (!url) return;
@@ -522,7 +539,6 @@ wss.on('connection', ws => {
     }
 
     if (type === 'video-clear') {
-      if (++counts.general > 10) return;
       if (!canControl(room, peerId)) return;
       room.video = null; room.videoMeta = null; room.state = null;
       broadcast(room, { t: 'video-clear', from: peerId, by: peer.name });
@@ -530,7 +546,6 @@ wss.on('connection', ws => {
     }
 
     if (type === 'queue-add') {
-      if (++counts.general > 20) return;
       const url = cleanUrl(message.url);
       if (!url || room.queue.length >= 30) return;
       const title = clean(message.title, 100).trim() || url;
@@ -542,7 +557,6 @@ wss.on('connection', ws => {
     }
 
     if (type === 'queue-remove') {
-      if (++counts.general > 20) return;
       if (!canControl(room, peerId)) return;
       room.queue = room.queue.filter(q => q.id !== clean(message.id, 16));
       scheduleSave();
@@ -551,7 +565,6 @@ wss.on('connection', ws => {
     }
 
     if (type === 'queue-next') {
-      if (++counts.general > 10) return;
       if (!canControl(room, peerId)) return;
       const next = room.queue.shift();
       if (!next) return;
@@ -562,7 +575,6 @@ wss.on('connection', ws => {
     }
 
     if (type === 'subtitle-share') {
-      if (++counts.general > 30) return;
       const subName = clean(message.name, 100).trim() || 'Subtitles';
       const vtt = clean(message.vtt, 220000);
       if (!vtt.startsWith('WEBVTT')) return;
@@ -573,7 +585,6 @@ wss.on('connection', ws => {
     }
 
     if (type === 'ready') {
-      if (++counts.general > 15) return;
       peer.ready = !!message.ready;
       broadcastPeers(room);
       const list = [...room.peers.values()];
@@ -586,14 +597,12 @@ wss.on('connection', ws => {
     }
 
     if (type === 'countdown') {
-      if (++counts.general > 30) return;
       if (!canControl(room, peerId)) return;
       broadcast(room, { t: 'countdown', seconds: 3, startAt: Date.now() + 3100, byName: peer.name });
       return;
     }
 
     if (type === 'file-info') {
-      if (++counts.general > 60) return;
       peer.fileDuration = Number.isFinite(message.duration) && message.duration > 0 ? Math.round(message.duration) : 0;
       broadcastPeers(room);
       return;
@@ -601,7 +610,6 @@ wss.on('connection', ws => {
 
     // Fun feature: Intermission / Snack Break countdown
     if (type === 'intermission') {
-      if (++counts.general > 20) return;
       const minutes = Math.min(30, Math.max(0, Number(message.minutes) || 0));
       room.intermissionUntil = minutes > 0 ? Date.now() + minutes * 60000 : 0;
       broadcast(room, { t: 'intermission', until: room.intermissionUntil, minutes, byName: peer.name });
@@ -610,7 +618,6 @@ wss.on('connection', ws => {
 
     // Fun feature: Soundboard synthesized cue relay
     if (type === 'sfx') {
-      if (++counts.general > 25) return;
       const name = clean(message.name, 20);
       if (!['dun', 'rimshot', 'pop', 'cheer'].includes(name)) return;
       broadcast(room, { t: 'sfx', name, byName: peer.name });
@@ -619,7 +626,6 @@ wss.on('connection', ws => {
 
     // Fun feature: Blurred plot-twist prediction cards
     if (type === 'prediction') {
-      if (++counts.general > 20) return;
       const text = clean(message.text, 200).trim();
       if (!text) return;
       const pred = { id: safeId(4), by: peer.name, text, revealed: false, at: Date.now() };
@@ -631,7 +637,6 @@ wss.on('connection', ws => {
     }
 
     if (type === 'prediction-reveal') {
-      if (++counts.general > 20) return;
       const pred = room.predictions.find(p => p.id === clean(message.id, 16));
       if (!pred) return;
       pred.revealed = true;
@@ -642,7 +647,6 @@ wss.on('connection', ws => {
 
     // Fun feature: Synced 3x3 Movie Trope Bingo board
     if (type === 'bingo-toggle') {
-      if (++counts.general > 30) return;
       const idx = Number(message.idx);
       if (!Number.isInteger(idx) || idx < 0 || idx > 8) return;
       room.bingo[idx] = !room.bingo[idx];
@@ -651,7 +655,6 @@ wss.on('connection', ws => {
     }
 
     if (type === 'bingo-reset') {
-      if (++counts.general > 15) return;
       room.bingo = Array(9).fill(false);
       broadcast(room, { t: 'bingo', bingo: room.bingo, byName: peer.name, reset: true });
       return;
@@ -659,7 +662,6 @@ wss.on('connection', ws => {
 
     // Fun feature: Movie night streak bump
     if (type === 'night-bump') {
-      if (++counts.general > 60) return;
       room.nights = (room.nights || 1) + 1;
       scheduleSave();
       broadcast(room, { t: 'nights', nights: room.nights });
@@ -668,16 +670,15 @@ wss.on('connection', ws => {
 
     // Background P2P Episode Transfer (WebRTC DataChannel signaling)
     if (type === 'file-offer') {
-      if (++counts.general > 30) return;
       const name = clean(message.name, 160).trim() || 'movie.mp4';
-      const size = Number(message.size) || 0;
+      const rawSize = Number(message.size);
+      const size = Number.isFinite(rawSize) && rawSize > 0 ? Math.min(rawSize, 50 * 1024 * 1024 * 1024) : 0;
       const mime = clean(message.mime, 80) || 'video/mp4';
       broadcast(room, { t: 'file-offer', from: peerId, byName: peer.name, name, size, mime }, ws);
       return;
     }
 
     if (type === 'file-accept') {
-      if (++counts.general > 10) return;
       const target = room.peers.get(clean(message.to, 32));
       if (!target || target.id === peerId) return;
       send(target.ws, { t: 'file-accept', from: peerId, byName: peer.name });
@@ -693,7 +694,6 @@ wss.on('connection', ws => {
     }
 
     if (type === 'peer-status') {
-      if (++counts.general > 20) return;
       const status = clean(message.status, 16);
       if (!['ad', 'buffering', 'ok'].includes(status)) return;
       broadcast(room, { t: 'peer-status', from: peerId, byName: peer.name, status, active: !!message.active }, ws);
@@ -701,7 +701,6 @@ wss.on('connection', ws => {
     }
 
     if (type === 'voice-state') {
-      if (++counts.general > 20) return;
       const joined = !!message.inVoice;
       const wasInVoice = peer.inVoice;
       peer.inVoice = joined;
@@ -740,7 +739,6 @@ wss.on('connection', ws => {
     }
 
     if (type === 'stream-start') {
-      if (++counts.general > 80) return;
       const mode = message.mode === 'screen' ? 'screen' : 'file';
       const title = clean(message.title, 140).trim() || (mode === 'screen' ? 'Shared Screen' : 'Local Video');
       const duration = Number.isFinite(message.duration) && message.duration > 0 ? message.duration : 0;
@@ -753,7 +751,6 @@ wss.on('connection', ws => {
     }
 
     if (type === 'stream-stop') {
-      if (++counts.general > 80) return;
       if (!room.stream || room.stream.hostId !== peerId) return;
       const title = room.stream.title;
       room.stream = null;
@@ -822,3 +819,13 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`Watch Party server running on http://localhost:${PORT}`);
 });
 server.on('error', err => console.error('HTTP server error:', err));
+
+const shutdown = () => {
+  flushStore();
+  clearInterval(heartbeatInterval);
+  try { wss.close(); } catch {}
+  try { server.close(() => process.exit(0)); } catch { process.exit(0); }
+  setTimeout(() => process.exit(0), 2000).unref();
+};
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);

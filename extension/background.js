@@ -43,7 +43,8 @@ chrome.runtime.onConnect.addListener(port => {
           t: 'join',
           room: m.room,
           name: m.name || 'Guest',
-          kind: 'extension'
+          kind: 'extension',
+          password: m.password || ''
         }));
         if (m.label) {
           ws.send(JSON.stringify({ t: 'chat', text: `synced video: ${m.label}` }));
@@ -54,11 +55,15 @@ chrome.runtime.onConnect.addListener(port => {
       ws.onmessage = e => {
         try {
           const data = JSON.parse(e.data);
-          // Only forward playback sync messages into the page.
+          // Forward playback sync messages and room errors into the page.
           if (data.t === 'pong' || data.t === 'state') {
             safePost(data);
           } else if (data.t === 'welcome' && data.state) {
             safePost(data.state);
+          } else if (data.t === 'join-error') {
+            safePost({ t: 'wp-error', message: data.message || 'Could not join room' });
+          } else if (data.t === 'kicked') {
+            safePost({ t: 'wp-error', message: `Removed by ${data.byName || 'host'}` });
           }
         } catch {
           // Ignore malformed payloads.

@@ -53,19 +53,18 @@
       'display:flex',
       'align-items:center',
       'gap:8px',
-      'background:rgba(21,18,38,0.92)',
-      'color:#f3efff',
-      'border:1px solid rgba(255,200,87,0.45)',
+      'background:rgba(11,13,18,0.92)',
+      'color:#f4f6fa',
+      'border:1px solid rgba(245,196,81,0.45)',
       'border-radius:999px',
       'padding:6px 12px',
       'font-size:12px',
       'font-weight:600',
-      'box-shadow:0 8px 24px rgba(0,0,0,0.4)',
-      'backdrop-filter:blur(6px)'
+      'box-shadow:0 8px 24px rgba(0,0,0,0.45)'
     ].join(';');
 
     const dot = document.createElement('span');
-    dot.style.cssText = 'width:8px;height:8px;border-radius:999px;background:#3dd68c;flex:none;';
+    dot.style.cssText = 'width:8px;height:8px;border-radius:999px;background:#2dd4a0;flex:none;';
     dot.id = 'wp-dot';
 
     overlayText = document.createElement('span');
@@ -74,7 +73,7 @@
     const closeBtn = document.createElement('button');
     closeBtn.textContent = '×';
     closeBtn.title = 'Disconnect Watch Party';
-    closeBtn.style.cssText = 'border:0;background:transparent;color:#a69ec9;font-size:16px;line-height:1;cursor:pointer;padding:0 2px;';
+    closeBtn.style.cssText = 'border:0;background:transparent;color:#98a2b7;font-size:16px;line-height:1;cursor:pointer;padding:0 2px;';
     closeBtn.onclick = () => disconnect();
 
     pill.append(dot, overlayText, closeBtn);
@@ -153,6 +152,7 @@
       open: activeCfg.server,
       room: activeCfg.room,
       name: activeCfg.name,
+      password: activeCfg.password || '',
       label: `${document.title || location.hostname}, ${dur}s`
     });
   }

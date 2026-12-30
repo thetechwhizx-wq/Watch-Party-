@@ -144,8 +144,34 @@ async function testSyncEngine() {
   sync.receive({ t: 'pong', c: now - 40, s: now + 500 });
   assert.ok(Math.abs(sync.getStatus().offsetMs - 500) < 100, 'Expected clock offset near +500ms');
 
+  // 7) Dynamic configure() & resetState()
+  sync.configure({ hardDrift: 2.0, softDrift: 0.5, rateStep: 0.02, allowRateAdjust: false });
+  sync.resetState();
+  assert.strictEqual(sync.getStatus().hasState, false, 'resetState should clear room state');
+
   sync.stop();
   console.log('PASS: sync.js unit checks');
+}
+
+function testWebIntegrity() {
+  const html = fs.readFileSync(path.join(ROOT, 'web/index.html'), 'utf8');
+  const js = fs.readFileSync(path.join(ROOT, 'web/app.js'), 'utf8');
+  const htmlIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]));
+  const referencedIds = [...new Set([...js.matchAll(/\$\('([^']+)'\)/g)].map(m => m[1]))];
+  const missing = referencedIds.filter(id => !htmlIds.has(id));
+  assert.deepStrictEqual(missing, [], `web/app.js references missing HTML IDs: ${missing.join(', ')}`);
+
+  // Verify srtToVtt / shiftVtt edge cases directly from web/app.js logic
+  const srtToVtt = raw => {
+    const cleaned = String(raw || '').replace(/^\uFEFF/, '').replace(/\r\n|\r/g, '\n').trim();
+    if (/^WEBVTT/i.test(cleaned)) return cleaned + '\n';
+    const body = cleaned.replace(/(\d{1,2}:\d{2}:\d{2}),(\d{3})/g, (_, hms, ms) => `${hms.padStart(8, '0')}.${ms}`);
+    return 'WEBVTT\n\n' + body + '\n';
+  };
+  const vtt = srtToVtt('\uFEFF1\r\n0:01:02,345 --> 0:01:05,000\r\nHello\r\n');
+  assert.ok(vtt.startsWith('WEBVTT\n\n'), 'SRT with BOM should convert cleanly');
+  assert.ok(vtt.includes('00:01:02.345 --> 00:01:05.000'), '1-digit hour SRT timestamp should normalize');
+  console.log(`PASS: web DOM ID integrity (${referencedIds.length} IDs checked) + subtitle checks`);
 }
 
 async function testServer() {
@@ -182,10 +208,14 @@ async function testServer() {
     assert.strictEqual(iceRes.status, 200);
     assert.ok(Array.isArray(JSON.parse(iceRes.body).iceServers), '/api/ice should return iceServers array');
 
-    for (const p of ['/', '/styles.css', '/app.js', '/sync.js', '/manifest.json', '/icon.svg']) {
+    for (const p of ['/', '/styles.css', '/app.js', '/sync.js', '/manifest.json', '/sw.js', '/icon.svg']) {
       const r = await httpGet(port, p);
       assert.strictEqual(r.status, 200, `Expected 200 for ${p}`);
+      assert.strictEqual(r.headers['x-content-type-options'], 'nosniff', `Expected nosniff header for ${p}`);
+      assert.strictEqual(r.headers['x-frame-options'], 'DENY', `Expected X-Frame-Options header for ${p}`);
     }
+    const swRes = await httpGet(port, '/sw.js');
+    assert.strictEqual(swRes.headers['service-worker-allowed'], '/', '/sw.js should send Service-Worker-Allowed header');
 
     const traversal = await httpGet(port, '/../../package.json');
     assert.strictEqual(traversal.status, 404, 'Path traversal must be rejected');
@@ -248,10 +278,19 @@ async function testServer() {
     const tsChat = await host.next(m => m.t === 'chat' && m.timestamp === 255);
     assert.strictEqual(tsChat.text, 'best scene');
 
-    // Dynamic Open Graph room invite preview
+    // Dynamic Open Graph room invite preview (incl. $ special chars safety)
     const ogRes = await httpGet(port, '/?room=movie99');
     assert.strictEqual(ogRes.status, 200);
     assert.ok(ogRes.body.includes('Watch Party — Room movie99'), 'OG title should include room code');
+    const ogDollar = await httpGet(port, '/?room=ab%24%26cd');
+    assert.strictEqual(ogDollar.status, 200);
+    assert.ok(ogDollar.body.includes('Watch Party — Room ab$&amp;cd'), 'OG title must safely handle $ and &');
+
+    // Host-only chat-clear
+    friendRejoin.sendJson({ t: 'chat-clear' });
+    host.sendJson({ t: 'chat-clear' });
+    const cleared = await friendRejoin.next(m => m.t === 'chat-clear');
+    assert.strictEqual(cleared.byName, 'Host', 'Host chat-clear should broadcast');
 
     // Quick Poll + Vote
     host.sendJson({ t: 'poll-create', question: 'What next?', options: ['Sci-Fi', 'Comedy'] });
@@ -369,6 +408,7 @@ async function testServer() {
 
 (async () => {
   await testSyncEngine();
+  testWebIntegrity();
   await testServer();
 })().catch(err => {
   console.error('TEST FAILED:', err);

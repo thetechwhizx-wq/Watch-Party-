@@ -5,7 +5,7 @@ plugins {
 android {
   namespace = "com.watchparty"
   compileSdk = 35
-  defaultConfig { applicationId = "com.watchparty"; minSdk = 26; targetSdk = 34; versionCode = 8; versionName = "0.7" }
+  defaultConfig { applicationId = "com.watchparty"; minSdk = 26; targetSdk = 34; versionCode = 9; versionName = "0.9" }
   compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
   kotlinOptions { jvmTarget = "17" }
   sourceSets["main"].assets.srcDirs("src/main/assets", "../../extension") // reuse sync.js

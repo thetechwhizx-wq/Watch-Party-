@@ -70,79 +70,115 @@ class LanFileServer(private val context: Context) {
     }
 
     private fun handle(socket: Socket) {
-        socket.use { s ->
-            val reader = BufferedReader(InputStreamReader(s.getInputStream()))
-            val reqLine = reader.readLine() ?: return
-            var rangeHeader: String? = null
-            while (true) {
-                val line = reader.readLine() ?: break
-                if (line.isEmpty()) break
-                if (line.startsWith("Range:", ignoreCase = true)) {
-                    rangeHeader = line.substringAfter(":").trim()
-                }
-            }
-
-            val uri = fileUri ?: return
-            val total = fileSize
-            val out = s.getOutputStream()
-
-            if (!reqLine.startsWith("GET ") && !reqLine.startsWith("HEAD ")) {
-                out.write("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n".toByteArray())
-                out.flush()
-                return
-            }
-
-            var start = 0L
-            var end = total - 1L
-            var partial = false
-
-            if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
-                val spec = rangeHeader.removePrefix("bytes=").substringBefore(",").trim()
-                val parts = spec.split("-")
-                if (parts.isNotEmpty() && parts[0].isNotEmpty()) {
-                    start = parts[0].toLongOrNull()?.coerceIn(0L, total - 1L) ?: 0L
-                    if (parts.size > 1 && parts[1].isNotEmpty()) {
-                        end = parts[1].toLongOrNull()?.coerceIn(start, total - 1L) ?: (total - 1L)
+        runCatching {
+            socket.soTimeout = 30000
+            socket.use { s ->
+                val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+                val reqLine = reader.readLine() ?: return
+                var rangeHeader: String? = null
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) break
+                    if (line.startsWith("Range:", ignoreCase = true)) {
+                        rangeHeader = line.substringAfter(":").trim()
                     }
-                    partial = true
                 }
-            }
 
-            val contentLen = (end - start + 1L).coerceAtLeast(0L)
-            val status = if (partial) "206 Partial Content" else "200 OK"
-            val headers = buildString {
-                append("HTTP/1.1 $status\r\n")
-                append("Content-Type: $mimeType\r\n")
-                append("Accept-Ranges: bytes\r\n")
-                append("Content-Length: $contentLen\r\n")
-                if (partial) append("Content-Range: bytes $start-$end/$total\r\n")
-                append("Access-Control-Allow-Origin: *\r\n")
-                append("Connection: close\r\n\r\n")
-            }
-            out.write(headers.toByteArray(Charsets.UTF_8))
+                val uri = fileUri ?: return
+                val total = fileSize
+                if (total <= 0L) return
+                val out = s.getOutputStream()
 
-            if (reqLine.startsWith("HEAD ")) {
-                out.flush()
-                return
-            }
-
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                var remainingToSkip = start
-                while (remainingToSkip > 0L) {
-                    val skipped = input.skip(remainingToSkip)
-                    if (skipped <= 0L) break
-                    remainingToSkip -= skipped
+                if (!reqLine.startsWith("GET ") && !reqLine.startsWith("HEAD ")) {
+                    out.write("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n".toByteArray())
+                    out.flush()
+                    return
                 }
-                val buf = ByteArray(64 * 1024)
-                var remaining = contentLen
-                while (remaining > 0L && running) {
-                    val toRead = minOf(buf.size.toLong(), remaining).toInt()
-                    val n = input.read(buf, 0, toRead)
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                    remaining -= n
+
+                var start = 0L
+                var end = total - 1L
+                var partial = false
+
+                if (rangeHeader != null && rangeHeader.startsWith("bytes=", ignoreCase = true)) {
+                    val spec = rangeHeader.substring(6).substringBefore(",").trim()
+                    val dash = spec.indexOf('-')
+                    if (dash >= 0) {
+                        val left = spec.substring(0, dash).trim()
+                        val right = spec.substring(dash + 1).trim()
+                        if (left.isEmpty() && right.isNotEmpty()) {
+                            // Suffix range: bytes=-500
+                            val suffix = right.toLongOrNull()
+                            if (suffix != null && suffix > 0L) {
+                                start = (total - suffix).coerceAtLeast(0L)
+                                end = total - 1L
+                                partial = true
+                            }
+                        } else if (left.isNotEmpty()) {
+                            val parsedStart = left.toLongOrNull()
+                            if (parsedStart == null || parsedStart < 0L || parsedStart >= total) {
+                                val err = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$total\r\nConnection: close\r\n\r\n"
+                                out.write(err.toByteArray(Charsets.UTF_8))
+                                out.flush()
+                                return
+                            }
+                            start = parsedStart
+                            if (right.isNotEmpty()) {
+                                val parsedEnd = right.toLongOrNull()
+                                if (parsedEnd != null) {
+                                    end = parsedEnd.coerceIn(start, total - 1L)
+                                }
+                            }
+                            partial = true
+                        }
+                    }
                 }
-                out.flush()
+
+                val safeMime = mimeType.replace(Regex("[\\r\\n]"), "").ifBlank { "video/mp4" }
+                val safeName = fileName.replace(Regex("[^A-Za-z0-9._ -]"), "_").ifBlank { "movie.mp4" }
+                val contentLen = (end - start + 1L).coerceAtLeast(0L)
+                val status = if (partial) "206 Partial Content" else "200 OK"
+                val headers = buildString {
+                    append("HTTP/1.1 $status\r\n")
+                    append("Content-Type: $safeMime\r\n")
+                    append("Content-Disposition: inline; filename=\"$safeName\"\r\n")
+                    append("Accept-Ranges: bytes\r\n")
+                    append("Content-Length: $contentLen\r\n")
+                    if (partial) append("Content-Range: bytes $start-$end/$total\r\n")
+                    append("Access-Control-Allow-Origin: *\r\n")
+                    append("Connection: close\r\n\r\n")
+                }
+                out.write(headers.toByteArray(Charsets.UTF_8))
+
+                if (reqLine.startsWith("HEAD ")) {
+                    out.flush()
+                    return
+                }
+
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    var remainingToSkip = start
+                    while (remainingToSkip > 0L) {
+                        val skipped = input.skip(remainingToSkip)
+                        if (skipped > 0L) {
+                            remainingToSkip -= skipped
+                        } else {
+                            // Some ContentResolver streams return 0 from skip() before EOF.
+                            val toRead = minOf(buf.size.toLong(), remainingToSkip).toInt()
+                            val n = input.read(buf, 0, toRead)
+                            if (n <= 0) break
+                            remainingToSkip -= n
+                        }
+                    }
+                    var remaining = contentLen
+                    while (remaining > 0L && running) {
+                        val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                        val n = input.read(buf, 0, toRead)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        remaining -= n
+                    }
+                    out.flush()
+                }
             }
         }
     }

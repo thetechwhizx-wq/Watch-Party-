@@ -98,6 +98,7 @@ class MainActivity : Activity() {
 
     private var server = "https://watch-party-pw7h.onrender.com"
     private var room = ""
+    private var roomPassword = ""
     private var displayName = ""
     private var favoriteUrl = ""
     private var blockRedirects = true
@@ -770,7 +771,11 @@ class MainActivity : Activity() {
 
     private fun showHome() {
         val roomLabel = TextUtils.htmlEncode(if (room.isNotEmpty()) room else "Not joined")
-        val roomStateColor = if (connected) "#2dd4a0" else "#f59e0b"
+        val roomStateColor = when {
+            room.isEmpty() -> "#98a2b7"
+            connected -> "#2dd4a0"
+            else -> "#f59e0b"
+        }
         val baseWeb = if (room.isNotEmpty()) {
             "${server.removeSuffix("/")}/?room=${Uri.encode(room)}"
         } else {
@@ -871,6 +876,12 @@ class MainActivity : Activity() {
             setSingleLine()
             setText(room)
         }
+        val pwdInput = EditText(this).apply {
+            hint = "Room password (optional)"
+            setSingleLine()
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setText(roomPassword)
+        }
 
         // Auto-parse invite link if user pastes one into the top box
         inviteInput.addTextChangedListener(object : android.text.TextWatcher {
@@ -896,6 +907,7 @@ class MainActivity : Activity() {
             addView(nameInput)
             addView(serverInput)
             addView(roomInput)
+            addView(pwdInput)
         }
 
         AlertDialog.Builder(this)
@@ -904,6 +916,7 @@ class MainActivity : Activity() {
             .setPositiveButton("Join") { _, _ ->
                 server = serverInput.text.toString().trim().removeSuffix("/")
                 room = roomInput.text.toString().trim()
+                roomPassword = pwdInput.text.toString()
                 displayName = nameInput.text.toString().trim().ifEmpty { "Android" }
 
                 prefs.edit()
@@ -1019,6 +1032,7 @@ class MainActivity : Activity() {
                             .put("name", displayName)
                             .put("kind", "android")
                             .put("clientId", clientId)
+                            .put("password", roomPassword)
                             .toString()
                     )
                     broadcastActiveFrame()
@@ -1332,6 +1346,10 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         cancelRetry()
+        filePathCallback?.onReceiveValue(null)
+        filePathCallback = null
+        pendingMicRequest?.deny()
+        pendingMicRequest = null
         lanServer.stop()
         chatDialog?.dismiss()
         val ws = socket

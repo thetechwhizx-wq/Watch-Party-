@@ -32,13 +32,14 @@
   let intentionallyLeft = false, reconnectTimer = null, reconnectAttempts = 0, wakeTimer = null;
   let pingTimer = null, statusTimer = null, statsTimer = null, ytPollTimer = null;
   let toastTimer = null, hudTimer = null, fsToastTimer = null, bufferNoticeTimer = null, countdownTimer = null;
+  let skipTimerLeft = null, skipTimerRight = null, lastSavedProgressAt = 0, diagTimer = null, lastStreamDiag = '';
   let localIsBuffering = false, pausedByAd = false, pausedByBuffer = false;
   let lastShownState = null, lastSysText = '', lastSysAt = 0;
   let tagCurrentTimestamp = false;
   let currentLocalFile = null; // Kept for P2P DataChannel "Send Copy"
 
   // P2P DataChannel file transfer state
-  let xferPC = null, xferDC = null, xferPeerId = null;
+  let xferPC = null, xferDC = null, xferPeerId = null, xferPendingIce = [], offeredFile = null;
   let xferRecvChunks = [], xferRecvMeta = null, xferRecvBytes = 0, xferResultBlobUrl = null;
   let pendingFileOffer = null;
 
@@ -51,15 +52,16 @@
   // WebRTC movie streaming
   let activeStream = null, outboundMediaStream = null, outboundMode = null, outboundVideoEl = null;
   const hostPCs = new Map();
-  let viewerPC = null, viewerPendingIce = [], viewerVideoEl = null;
+  let viewerPC = null, viewerPendingIce = [], viewerVideoEl = null, viewerDiscTimer = null;
   let viewerTelemetry = { playing: false, time: 0, duration: 0, rate: 1, at: 0 };
   let isSeekingSlider = false;
   let prevStatsBytes = 0, prevStatsAt = 0, prevLoss = 0, prevRecv = 0, lossStrikes = 0;
 
   // Built-in WebRTC Voice + VAD + PTT + Movie Ducking + Vocal EQ + Studio Mixer
   let inVoice = false, voiceMuted = false, voiceDeafened = false, pttActive = false, myHeadphones = false;
-  let rawMicStream = null, voiceStream = null;
+  let rawMicStream = null, voiceStream = null, micSrcNode = null;
   let micGainNode = null, micGateGain = null, micDestNode = null, micAnalyser = null, micBuf = null, micGateOpen = true;
+  let micTestActive = false, micTestGain = null;
   let voiceMasterGain = 1.5, myMicGainVal = 1.2, myMicGateVal = 8, duckRatio = 0.55;
   const voicePCs = new Map(); // peerId -> { pc, pendingIce, audioEl, gainNode, analyser, buf }
   const peerVolumes = new Map(); // peerId -> 0..1.5
@@ -111,17 +113,22 @@
     setTimeout(() => el.remove(), 2200);
   }
   function flashSkip(side) {
-    const el = $(side === 'left' ? 'skipFlashLeft' : 'skipFlashRight');
+    const isLeft = side === 'left';
+    const el = $(isLeft ? 'skipFlashLeft' : 'skipFlashRight');
     el.hidden = false;
-    setTimeout(() => { el.hidden = true; }, 550);
+    if (isLeft) { clearTimeout(skipTimerLeft); skipTimerLeft = setTimeout(() => { el.hidden = true; }, 550); }
+    else { clearTimeout(skipTimerRight); skipTimerRight = setTimeout(() => { el.hidden = true; }, 550); }
   }
   function shareInvite() {
+    const inviteUrl = `${location.origin}/?room=${encodeURIComponent(roomCode)}`;
+    const pwdHint = roomSettings.hasPassword ? ' (ask me for the password)' : '';
+    const text = `Join my Watch Party room "${roomCode}"${pwdHint}`;
     if (navigator.share) {
-      navigator.share({ title: 'Watch Party', text: `Join room ${roomCode}`, url: location.href }).catch(() => {});
+      navigator.share({ title: `Watch Party — ${roomCode}`, text, url: inviteUrl }).catch(() => {});
     } else if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(location.href).then(() => toast('Invite link copied!')).catch(() => prompt('Copy invite:', location.href));
+      navigator.clipboard.writeText(inviteUrl).then(() => toast('Invite link copied!')).catch(() => prompt('Copy invite:', inviteUrl));
     } else {
-      prompt('Copy invite:', location.href);
+      prompt('Copy invite:', inviteUrl);
     }
   }
   function setConn(cls, text) { $('connPill').className = `status-pill ${cls}`; $('connText').textContent = text; }
@@ -211,8 +218,11 @@
 
   // ---------- Resume Progress Persistence ----------
 
-  function saveProgress(time) {
+  function saveProgress(time, force = false) {
     if (!currentMediaKey || !Number.isFinite(time) || time < 15) return;
+    const now = Date.now();
+    if (!force && now - lastSavedProgressAt < 5000) return;
+    lastSavedProgressAt = now;
     safeSet(localStorage, `wp_prog_${currentMediaKey}`, String(Math.round(time)));
   }
   function checkResumeBanner(key, videoEl) {
@@ -232,7 +242,12 @@
 
   // ---------- Subtitles (.srt -> .vtt, sharing, +/- 0.5s offset) ----------
 
-  const srtToVtt = raw => 'WEBVTT\n\n' + String(raw || '').replace(/\r\n|\r/g, '\n').trim().replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2') + '\n';
+  const srtToVtt = raw => {
+    const cleaned = String(raw || '').replace(/^\uFEFF/, '').replace(/\r\n|\r/g, '\n').trim();
+    if (/^WEBVTT/i.test(cleaned)) return cleaned + '\n';
+    const body = cleaned.replace(/(\d{1,2}:\d{2}:\d{2}),(\d{3})/g, (_, hms, ms) => `${hms.padStart(8, '0')}.${ms}`);
+    return 'WEBVTT\n\n' + body + '\n';
+  };
   function shiftVtt(vtt, offsetSec) {
     if (!offsetSec) return vtt;
     const toMs = (h, m, s, ms) => ((+h * 3600 + +m * 60 + +s) * 1000) + +ms;
@@ -241,7 +256,7 @@
       const h = Math.floor(clamped / 3600000), m = Math.floor((clamped % 3600000) / 60000), s = Math.floor((clamped % 60000) / 1000), ms = clamped % 1000;
       return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
     };
-    return vtt.replace(/(\d{2}):(\d{2}):(\d{2})\.(\d{3})/g, (_, h, m, s, ms) => fmt(toMs(h, m, s, ms) + offsetSec * 1000));
+    return String(vtt || '').replace(/(\d{1,2}):(\d{2}):(\d{2})\.(\d{3})/g, (_, h, m, s, ms) => fmt(toMs(h, m, s, ms) + offsetSec * 1000));
   }
   function revokeSubUrl() { if (currentSubUrl) { URL.revokeObjectURL(currentSubUrl); currentSubUrl = null; } }
   function applyCurrentSubtitles() {
@@ -390,12 +405,35 @@
 
   // ---------- Chat, Queue, Countdown, Peers ----------
 
-  function addLog(text, sender = null, isSystem = false, isMine = false, ts = Date.now(), videoTimestamp = null) {
+  function appendRichText(parent, text) {
+    const str = String(text || '');
+    const re = /(https?:\/\/[^\s<>"']+)/gi;
+    let last = 0, match;
+    while ((match = re.exec(str))) {
+      if (match.index > last) parent.append(document.createTextNode(str.slice(last, match.index)));
+      let url = match[0];
+      // Trim trailing punctuation not typically part of a URL.
+      let tail = '';
+      while (/[.,!?;:)\]]$/.test(url)) { tail = url.slice(-1) + tail; url = url.slice(0, -1); }
+      const a = document.createElement('a');
+      a.className = 'chat-link';
+      a.href = url;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.textContent = url;
+      parent.append(a);
+      if (tail) parent.append(document.createTextNode(tail));
+      last = match.index + match[0].length;
+    }
+    if (last < str.length) parent.append(document.createTextNode(str.slice(last)));
+  }
+
+  function addLog(text, sender = null, isSystem = false, isMine = false, ts = Date.now(), videoTimestamp = null, silent = false) {
     if (isSystem) {
       const now = Date.now();
       if (text === lastSysText && now - lastSysAt < 3000) return;
       lastSysText = text; lastSysAt = now;
-    } else {
+    } else if (!silent) {
       if (REACTIONS.includes(text.trim())) spawnEmoji(text.trim());
       if (!isMine) showFsToast(`${sender}: ${text}`);
     }
@@ -422,11 +460,11 @@
         };
         body.append(chip);
       }
-      body.append(document.createTextNode(text));
+      appendRichText(body, text);
       el.append(head, body);
     }
     log.append(el);
-    if (nearBottom || isMine) { log.scrollTop = log.scrollHeight; $('unreadBadge').hidden = true; }
+    if (nearBottom || isMine || silent) { log.scrollTop = log.scrollHeight; $('unreadBadge').hidden = true; }
     else if (!isSystem) { $('unreadBadge').hidden = false; $('unreadBadge').textContent = 'New ↓'; }
   }
 
@@ -524,16 +562,27 @@
     else { banner.className = 'hint warn'; banner.textContent = `⚠ Different cuts: ${withFiles.map(p => `${p.name} ${fmtTime(p.fileDuration)}`).join(' vs ')} (diff ${diff}s).`; }
   }
 
+  function updateSpeakingIndicators() {
+    const chips = $('peers')?.children;
+    if (!chips) return;
+    for (const chip of chips) {
+      const pid = chip.dataset?.peerId;
+      if (pid) chip.classList.toggle('speaking', activeSpeakers.has(pid));
+    }
+  }
+
   function renderPeers() {
     $('peerCount').textContent = String(peers.length);
     isHost = roomSettings.hostId === myId;
     $('hostBtn').hidden = !isHost;
+    $('clearChatBtn').hidden = !isHost;
     $('lockControls').checked = !!roomSettings.lockControls;
     $('autoPauseBuffer').checked = !!roomSettings.autoPauseBuffer;
 
     const wrap = $('peers'); wrap.replaceChildren();
     for (const p of peers) {
       const chip = document.createElement('span'); chip.className = 'peer-chip';
+      chip.dataset.peerId = p.id;
       if (p.id === myId) chip.classList.add('me');
       if (p.ready) chip.classList.add('ready');
       if (p.streaming) chip.classList.add('host');
@@ -615,8 +664,8 @@
     prevStatsBytes = 0; prevStatsAt = 0; prevLoss = 0; prevRecv = 0; lossStrikes = 0;
   }
   function revokeObjectUrl() { if (currentObjectUrl) { URL.revokeObjectURL(currentObjectUrl); currentObjectUrl = null; } }
-  function closeAllHostPCs() { for (const e of hostPCs.values()) { try { e.pc.close(); } catch {} } hostPCs.clear(); }
-  function closeViewerPC() { if (viewerPC) { try { viewerPC.close(); } catch {} viewerPC = null; } viewerPendingIce = []; }
+  function closeAllHostPCs() { for (const e of hostPCs.values()) { clearTimeout(e.discTimer); try { e.pc.close(); } catch {} } hostPCs.clear(); }
+  function closeViewerPC() { clearTimeout(viewerDiscTimer); viewerDiscTimer = null; if (viewerPC) { try { viewerPC.close(); } catch {} viewerPC = null; } viewerPendingIce = []; }
 
   function stopStreaming(notifyServer = true) {
     const wasHosting = mode === 'stream-host';
@@ -716,8 +765,9 @@
             limitReason ? `· ${limitReason} limit` : '',
             fracLost > 0.01 ? `· ${Math.round(fracLost * 100)}% loss` : ''
           ].filter(Boolean).join(' ');
+          lastStreamDiag = `${width}×${height}${fps ? ` @ ${fps}fps` : ''}${mbpsText}${tags ? ` ${tags}` : ''}`;
           $('streamStats').hidden = false;
-          $('streamStats').textContent = `Live: ${width}×${height}${fps ? ` · ${fps} fps` : ''}${mbpsText}${tags ? ` ${tags}` : ''}`;
+          $('streamStats').textContent = `Live: ${lastStreamDiag}`;
         }
       } catch {}
     }, 2000);
@@ -767,6 +817,7 @@
       checkResumeBanner(currentMediaKey, v);
     };
     v.addEventListener('timeupdate', () => saveProgress(v.currentTime));
+    v.addEventListener('pause', () => saveProgress(v.currentTime, true));
     v.addEventListener('ended', () => { if (!isLocal && queue.length && isHost) send({ t: 'queue-next' }); });
     v.addEventListener('waiting', () => {
       clearTimeout(bufferNoticeTimer);
@@ -1008,9 +1059,15 @@
     }
 
     currentLocalFile = file;
+    currentMediaKey = `${file.name}_${file.size}`;
+    if (/\.(mkv|avi|wmv|flv)$/i.test(file.name)) {
+      $('fileWarn').hidden = false;
+      $('fileWarn').textContent = 'Note: .mkv/.avi files often play silently or fail in mobile browsers. MP4 (H.264 + AAC) works everywhere.';
+    }
     currentObjectUrl = URL.createObjectURL(file); v.src = currentObjectUrl;
     if (currentSubRawVtt) { player = v; applyCurrentSubtitles(); }
     $('screen').append(v); player = v; outboundVideoEl = v; mode = 'stream-host'; outboundMode = 'file';
+    updateMediaSession(file.name);
     setStageBadge(`Streaming: ${file.name}`); setSyncPill('Starting stream…', 'warn', true);
     $('fileInfo').textContent = `Streaming: ${file.name}`;
     showView('active'); updateActiveControls();
@@ -1023,6 +1080,10 @@
         v.addEventListener('loadedmetadata', ok); v.addEventListener('error', err);
       });
     } catch (err) { $('fileWarn').hidden = false; $('fileWarn').textContent = err.message; stopStreaming(false); return; }
+
+    checkResumeBanner(currentMediaKey, v);
+    v.addEventListener('timeupdate', () => saveProgress(v.currentTime));
+    v.addEventListener('pause', () => saveProgress(v.currentTime, true));
 
     await v.play().catch(() => {});
     const stream = typeof v.captureStream === 'function' ? v.captureStream() : v.mozCaptureStream();
@@ -1066,6 +1127,7 @@
     v.playsInline = true; v.autoplay = true; v.volume = Number($('rVol').value) || 1; v.muted = false;
     v.setAttribute('playsinline', ''); v.setAttribute('webkit-playsinline', '');
     $('screen').append(v); viewerVideoEl = v; player = v;
+    updateMediaSession(info.title);
     setStageBadge(`🔴 ${info.hostName}: ${info.title}`); setSyncPill('Connecting…', 'warn', true);
     $('fileInfo').textContent = `Watching ${info.hostName}'s stream`;
     $('remoteControls').hidden = false;
@@ -1110,11 +1172,11 @@
         });
       };
       pc.onicecandidate = e => { if (e.candidate) send({ t: 'signal', to: fromId, data: { type: 'ice', candidate: e.candidate } }); };
-      let viewerDiscTimer = null;
+      clearTimeout(viewerDiscTimer); viewerDiscTimer = null;
       pc.onconnectionstatechange = () => {
         if (pc !== viewerPC) return;
         if (pc.connectionState === 'connected') {
-          clearTimeout(viewerDiscTimer);
+          clearTimeout(viewerDiscTimer); viewerDiscTimer = null;
           setSyncPill('Live P2P', 'live', true);
           startStatsMonitor(() => viewerPC, 'in');
         } else if (pc.connectionState === 'connecting') {
@@ -1127,7 +1189,7 @@
             }
           }, 4000);
         } else if (pc.connectionState === 'failed') {
-          clearTimeout(viewerDiscTimer);
+          clearTimeout(viewerDiscTimer); viewerDiscTimer = null;
           setSyncPill('Stream blocked — tap Retry', 'bad', true);
         }
       };
@@ -1223,7 +1285,7 @@
       } catch {}
       isDuckingNow = someoneElseTalking;
       updateEffectiveGain();
-      renderPeers();
+      updateSpeakingIndicators();
     }, 100);
   }
 
@@ -1235,20 +1297,38 @@
     renderPerPeerVols();
   }
 
+  function stopMicTest() {
+    micTestActive = false;
+    if (micTestGain) {
+      try { micTestGain.disconnect(); } catch {}
+      micTestGain = null;
+    }
+    const btn = $('micTestBtn');
+    if (btn) { btn.textContent = 'Test Mic (Self-Hear)'; btn.classList.remove('active'); }
+  }
+
   function leaveVoice() {
     if (!inVoice && !voiceStream && !rawMicStream) return;
+    stopMicTest();
     inVoice = false; voiceMuted = false; voiceDeafened = false; pttActive = false; isDuckingNow = false; activeSpeakers.clear();
     clearInterval(vadTimer); updateEffectiveGain();
     for (const id of [...voicePCs.keys()]) closeVoicePeer(id);
+    try { micFxRingOsc?.stop(); } catch {}
+    for (const node of [micSrcNode, micFxFilter, micFxLow, micFxHigh, micFxDry, micFxWet, micFxRingOsc, micFxRingGain, micGainNode, micAnalyser, micDestNode]) {
+      try { node?.disconnect(); } catch {}
+    }
     for (const s of [rawMicStream, voiceStream]) {
       if (s) for (const t of s.getTracks()) { try { t.stop(); } catch {} }
     }
-    rawMicStream = null; voiceStream = null;
+    rawMicStream = null; voiceStream = null; micSrcNode = null;
+    micFxFilter = null; micFxLow = null; micFxHigh = null; micFxDry = null; micFxWet = null;
+    micFxRingOsc = null; micFxRingGain = null;
     micGainNode = null; micGateGain = null; micDestNode = null; micAnalyser = null; micBuf = null;
     $('micMeterFill').style.width = '0%';
     send({ t: 'voice-state', inVoice: false, muted: false });
     $('voiceJoinBtn').textContent = '🎙 Join Voice'; $('voiceJoinBtn').classList.add('primary'); $('voiceJoinBtn').classList.remove('danger');
     $('voiceMuteBtn').hidden = true; $('voiceDeafenBtn').hidden = true; $('hpBtn').hidden = true; $('pttBtn').hidden = true;
+    updateSpeakingIndicators();
     renderPerPeerVols();
   }
 
@@ -1271,26 +1351,42 @@
       return;
     }
 
-    // Build processed mic transmit chain: highpass -> compressor -> gain/gate -> WebRTC
+    // Build processed mic transmit chain: highpass -> FX (incl. real robot ring-mod) -> compressor -> gain/gate -> WebRTC
     const ctx = ensureAudioCtx();
     if (ctx) {
       try {
-        const src = ctx.createMediaStreamSource(rawMicStream);
+        micSrcNode = ctx.createMediaStreamSource(rawMicStream);
         const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 80;
         micFxFilter = ctx.createBiquadFilter(); micFxFilter.type = 'allpass';
         micFxLow = ctx.createBiquadFilter(); micFxLow.type = 'lowshelf'; micFxLow.frequency.value = 260; micFxLow.gain.value = 0;
         micFxHigh = ctx.createBiquadFilter(); micFxHigh.type = 'highshelf'; micFxHigh.frequency.value = 1800; micFxHigh.gain.value = 0;
+
+        // Dry/wet parallel path for true AM ring-modulation "Sci-Fi Robot" voice FX.
+        micFxDry = ctx.createGain(); micFxDry.gain.value = 1;
+        micFxWet = ctx.createGain(); micFxWet.gain.value = 0;
+        const ringCarrier = ctx.createGain(); ringCarrier.gain.value = 0;
+        micFxRingOsc = ctx.createOscillator(); micFxRingOsc.type = 'sine'; micFxRingOsc.frequency.value = 55;
+        micFxRingGain = ctx.createGain(); micFxRingGain.gain.value = 0;
+        micFxRingOsc.connect(micFxRingGain);
+        micFxRingGain.connect(ringCarrier.gain);
+        micFxRingOsc.start();
+
         const comp = ctx.createDynamicsCompressor();
         comp.threshold.value = -22; comp.ratio.value = 3.5; comp.knee.value = 20; comp.attack.value = 0.006; comp.release.value = 0.15;
         micGainNode = ctx.createGain(); micGainNode.gain.value = myMicGainVal;
         micAnalyser = ctx.createAnalyser(); micAnalyser.fftSize = 256;
         micBuf = new Uint8Array(micAnalyser.frequencyBinCount);
         micDestNode = ctx.createMediaStreamDestination();
-        src.connect(hp);
+
+        micSrcNode.connect(hp);
         hp.connect(micFxFilter);
         micFxFilter.connect(micFxLow);
         micFxLow.connect(micFxHigh);
-        micFxHigh.connect(comp);
+        micFxHigh.connect(micFxDry);
+        micFxHigh.connect(ringCarrier);
+        ringCarrier.connect(micFxWet);
+        micFxDry.connect(comp);
+        micFxWet.connect(comp);
         comp.connect(micAnalyser);
         comp.connect(micGainNode);
         micGainNode.connect(micDestNode);
@@ -1375,14 +1471,27 @@
     else if (data.type === 'ice' && data.candidate) { const c = new RTCIceCandidate(data.candidate); e.pc.remoteDescription ? e.pc.addIceCandidate(c).catch(() => {}) : e.pendingIce.push(c); }
   }
 
-  function closeXfer() {
-    if (xferDC) { try { xferDC.close(); } catch {} xferDC = null; }
-    if (xferPC) { try { xferPC.close(); } catch {} xferPC = null; }
+  function closeXfer(hideBanner = false) {
+    if (xferDC) { xferDC.onmessage = xferDC.onopen = xferDC.onerror = xferDC.onclose = null; try { xferDC.close(); } catch {} xferDC = null; }
+    if (xferPC) { xferPC.onicecandidate = xferPC.ondatachannel = xferPC.onconnectionstatechange = null; try { xferPC.close(); } catch {} xferPC = null; }
     xferPeerId = null;
+    xferPendingIce = [];
+    xferRecvChunks = [];
+    xferRecvMeta = null;
+    xferRecvBytes = 0;
+    if (hideBanner) {
+      $('xferBanner').hidden = true;
+      $('xferBarWrap').hidden = true;
+      $('xferCancelBtn').hidden = true;
+      $('xferAcceptBtn').hidden = true;
+      $('xferPlayBtn').hidden = true;
+      $('xferSaveBtn').hidden = true;
+    }
   }
 
   async function startFileTransferTo(targetPeerId) {
-    if (!currentLocalFile) return toast('Load a local movie first.');
+    const file = offeredFile || currentLocalFile;
+    if (!file) return toast('Load a local movie first.');
     closeXfer();
     await refreshIce();
     xferPeerId = targetPeerId;
@@ -1393,27 +1502,56 @@
     dc.bufferedAmountLowThreshold = 256 * 1024;
 
     pc.onicecandidate = e => { if (e.candidate) send({ t: 'xfer-signal', to: targetPeerId, data: { type: 'ice', candidate: e.candidate } }); };
+    pc.onconnectionstatechange = () => {
+      if (pc !== xferPC) return;
+      if (pc.connectionState === 'failed') {
+        $('xferText').textContent = 'P2P transfer failed (network blocked).';
+        $('xferCancelBtn').hidden = true;
+        closeXfer(false);
+      }
+    };
+    dc.onerror = () => {
+      if (dc !== xferDC) return;
+      $('xferText').textContent = 'Transfer connection interrupted.';
+      $('xferCancelBtn').hidden = true;
+    };
+    dc.onclose = () => {
+      if (dc !== xferDC) return;
+      $('xferCancelBtn').hidden = true;
+    };
     dc.onopen = async () => {
-      const file = currentLocalFile;
-      dc.send(JSON.stringify({ meta: true, name: file.name, size: file.size, mime: file.type || 'video/mp4' }));
-      $('xferBanner').hidden = false; $('xferBarWrap').hidden = false;
+      try {
+        dc.send(JSON.stringify({ meta: true, name: file.name, size: file.size, mime: file.type || 'video/mp4' }));
+      } catch {
+        return;
+      }
+      $('xferBanner').hidden = false; $('xferBarWrap').hidden = false; $('xferCancelBtn').hidden = false;
       $('xferAcceptBtn').hidden = true; $('xferPlayBtn').hidden = true; $('xferSaveBtn').hidden = true;
       const CHUNK = 65536;
       let offset = 0;
       const startTs = Date.now();
-      while (offset < file.size && dc.readyState === 'open') {
-        if (dc.bufferedAmount > 2 * 1024 * 1024) {
-          await new Promise(r => { dc.onbufferedamountlow = () => { dc.onbufferedamountlow = null; r(); }; setTimeout(r, 80); });
+      try {
+        while (offset < file.size && dc === xferDC && dc.readyState === 'open') {
+          if (dc.bufferedAmount > 2 * 1024 * 1024) {
+            await new Promise(r => { dc.onbufferedamountlow = () => { dc.onbufferedamountlow = null; r(); }; setTimeout(r, 80); });
+          }
+          if (dc !== xferDC || dc.readyState !== 'open') break;
+          const slice = await file.slice(offset, offset + CHUNK).arrayBuffer();
+          dc.send(slice);
+          offset += slice.byteLength;
+          const pct = Math.min(100, Math.round((offset / file.size) * 100));
+          const mbps = ((offset * 8) / Math.max(0.2, (Date.now() - startTs) / 1000) / 1e6).toFixed(1);
+          $('xferText').textContent = `Sending "${file.name}": ${pct}% (${mbps} Mbps)`;
+          $('xferBarFill').style.width = `${pct}%`;
         }
-        const slice = await file.slice(offset, offset + CHUNK).arrayBuffer();
-        dc.send(slice);
-        offset += slice.byteLength;
-        const pct = Math.min(100, Math.round((offset / file.size) * 100));
-        const mbps = ((offset * 8) / Math.max(0.2, (Date.now() - startTs) / 1000) / 1e6).toFixed(1);
-        $('xferText').textContent = `Sending "${file.name}": ${pct}% (${mbps} Mbps)`;
-        $('xferBarFill').style.width = `${pct}%`;
+        if (offset >= file.size) {
+          $('xferText').textContent = `Sent "${file.name}" (100% lossless!)`;
+          $('xferCancelBtn').hidden = true;
+        }
+      } catch {
+        $('xferText').textContent = 'Transfer stopped.';
+        $('xferCancelBtn').hidden = true;
       }
-      if (offset >= file.size) $('xferText').textContent = `Sent "${file.name}" (100% lossless!)`;
     };
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
@@ -1427,14 +1565,24 @@
       xferPeerId = from; xferRecvChunks = []; xferRecvBytes = 0; xferRecvMeta = null;
       const pc = new RTCPeerConnection({ iceServers }); xferPC = pc;
       pc.onicecandidate = e => { if (e.candidate) send({ t: 'xfer-signal', to: from, data: { type: 'ice', candidate: e.candidate } }); };
+      pc.onconnectionstatechange = () => {
+        if (pc !== xferPC) return;
+        if (pc.connectionState === 'failed') {
+          $('xferText').textContent = 'P2P transfer failed (network blocked).';
+          $('xferCancelBtn').hidden = true;
+          closeXfer(false);
+        }
+      };
       pc.ondatachannel = ev => {
         const dc = ev.channel; xferDC = dc; dc.binaryType = 'arraybuffer';
+        dc.onerror = () => { if (dc === xferDC) { $('xferText').textContent = 'Transfer connection interrupted.'; $('xferCancelBtn').hidden = true; } };
         dc.onmessage = m => {
           if (typeof m.data === 'string') {
-            const parsed = JSON.parse(m.data);
-            if (parsed.meta) {
+            let parsed;
+            try { parsed = JSON.parse(m.data); } catch { return; }
+            if (parsed?.meta) {
               xferRecvMeta = parsed;
-              $('xferBanner').hidden = false; $('xferBarWrap').hidden = false;
+              $('xferBanner').hidden = false; $('xferBarWrap').hidden = false; $('xferCancelBtn').hidden = false;
               $('xferAcceptBtn').hidden = true; $('xferPlayBtn').hidden = true; $('xferSaveBtn').hidden = true;
             }
             return;
@@ -1448,9 +1596,11 @@
             if (xferRecvBytes >= xferRecvMeta.size) {
               const blob = new Blob(xferRecvChunks, { type: xferRecvMeta.mime || 'video/mp4' });
               const fileObj = new File([blob], xferRecvMeta.name || 'movie.mp4', { type: blob.type });
+              xferRecvChunks = [];
               if (xferResultBlobUrl) URL.revokeObjectURL(xferResultBlobUrl);
               xferResultBlobUrl = URL.createObjectURL(blob);
               $('xferText').textContent = `Received "${fileObj.name}" (lossless!)`;
+              $('xferCancelBtn').hidden = true;
               $('xferPlayBtn').hidden = false; $('xferSaveBtn').hidden = false;
               $('xferPlayBtn').onclick = () => {
                 playDirectOrHls(null, false, v => {
@@ -1466,13 +1616,17 @@
         };
       };
       await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+      while (xferPendingIce.length) await pc.addIceCandidate(xferPendingIce.shift()).catch(() => {});
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       send({ t: 'xfer-signal', to: from, data: { type: 'answer', sdp: pc.localDescription } });
     } else if (data.type === 'answer' && xferPC) {
       await xferPC.setRemoteDescription(new RTCSessionDescription(data.sdp)).catch(() => {});
-    } else if (data.type === 'ice' && data.candidate && xferPC) {
-      await xferPC.addIceCandidate(new RTCIceCandidate(data.candidate)).catch(() => {});
+      while (xferPendingIce.length) await xferPC.addIceCandidate(xferPendingIce.shift()).catch(() => {});
+    } else if (data.type === 'ice' && data.candidate) {
+      const c = new RTCIceCandidate(data.candidate);
+      if (xferPC?.remoteDescription) await xferPC.addIceCandidate(c).catch(() => {});
+      else xferPendingIce.push(c);
     }
   }
 
@@ -1485,7 +1639,7 @@
   let bingoState = Array(9).fill(false);
   const predEls = new Map();
   let intermissionTimer = null, ambilightTimer = null;
-  let micFxFilter = null, micFxLow = null, micFxHigh = null, micFxRingOsc = null, micFxRingGain = null;
+  let micFxFilter = null, micFxLow = null, micFxHigh = null, micFxDry = null, micFxWet = null, micFxRingOsc = null, micFxRingGain = null;
 
   function spawnConfetti() {
     const layer = $('confettiLayer'); if (!layer) return;
@@ -1606,16 +1760,35 @@
     micFxLow.gain.setTargetAtTime(0, now, 0.05);
     micFxHigh.gain.setTargetAtTime(0, now, 0.05);
     micFxFilter.type = 'allpass';
-    if (micFxRingGain) micFxRingGain.gain.setTargetAtTime(0, now, 0.05);
+    if (micFxDry) micFxDry.gain.setTargetAtTime(1, now, 0.04);
+    if (micFxWet) micFxWet.gain.setTargetAtTime(0, now, 0.04);
+    if (micFxRingGain) micFxRingGain.gain.setTargetAtTime(0, now, 0.04);
     if (preset === 'radio') {
       micFxFilter.type = 'bandpass'; micFxFilter.frequency.setTargetAtTime(1400, now, 0.05); micFxFilter.Q.setTargetAtTime(2.5, now, 0.05);
     } else if (preset === 'deep') {
       micFxLow.gain.setTargetAtTime(11, now, 0.05); micFxHigh.gain.setTargetAtTime(-8, now, 0.05);
     } else if (preset === 'bright') {
       micFxLow.gain.setTargetAtTime(-10, now, 0.05); micFxHigh.gain.setTargetAtTime(10, now, 0.05);
-    } else if (preset === 'robot' && micFxRingGain) {
-      micFxRingGain.gain.setTargetAtTime(0.6, now, 0.05);
+    } else if (preset === 'robot' && micFxDry && micFxWet && micFxRingGain) {
+      micFxDry.gain.setTargetAtTime(0.18, now, 0.04);
+      micFxWet.gain.setTargetAtTime(0.95, now, 0.04);
+      micFxRingGain.gain.setTargetAtTime(1.0, now, 0.04);
     }
+  }
+
+  function updateDiagBox() {
+    const box = $('diagBox');
+    if (!box || box.hidden) return;
+    const st = sync?.getStatus?.() || {};
+    const wsState = ws ? ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'][ws.readyState] || '?' : 'NONE';
+    const lines = [
+      `WS: ${wsState} · Room: ${roomCode || '-'} · Peers: ${peers.length}`,
+      `Sync: mode=${mode} seq=${st.seq || 0} rtt=${st.rttMs ?? '-'}ms offset=${st.offsetMs ?? 0}ms`,
+      `Stream: ${lastStreamDiag || (mode.startsWith('stream') ? 'negotiating…' : 'inactive')}`,
+      `Voice: ${inVoice ? `active (${voicePCs.size} peers, fx=${$('voiceFx')?.value || 'normal'})` : 'off'}`,
+      `Audio: preset=${$('audioPreset')?.value || 'loud'} boost=${Math.round(movieGainLevel * 100)}% eq=${$('vocalEq')?.checked ? 'on' : 'off'}`
+    ];
+    box.textContent = lines.join('\n');
   }
 
   function toggleAmbilight() {
@@ -1680,7 +1853,7 @@
           if (m.subtitle?.vtt) { currentSubRawVtt = m.subtitle.vtt; currentSubName = m.subtitle.name || 'Subtitles'; subOffsetSec = 0; }
           renderPeers(); renderQueue(); renderWatchlist(); renderBingo();
           if (Array.isArray(m.chatHistory) && m.chatHistory.length && !$('log').children.length) {
-            for (const c of m.chatHistory) addLog(c.text, c.name, false, c.name === myName, c.at, c.timestamp);
+            for (const c of m.chatHistory) addLog(c.text, c.name, false, c.name === myName, c.at, c.timestamp, true);
           }
           if (Array.isArray(m.polls)) { for (const p of m.polls) renderPoll(p); }
           if (Array.isArray(m.predictions)) { for (const p of m.predictions) renderPrediction(p); }
@@ -1731,6 +1904,10 @@
           }
           break;
         case 'countdown': runCountdown(m.startAt); spawnConfetti(); break;
+        case 'chat-clear':
+          $('log').replaceChildren(); pollEls.clear(); predEls.clear(); $('unreadBadge').hidden = true;
+          addLog(`Chat cleared by ${m.byName || 'host'}.`, null, true);
+          break;
         case 'chat': addLog(m.text, m.name, !!m.system || m.name === '•', m.from && m.from === myId, m.at, m.timestamp); break;
         case 'video': activeStream = null; if (m.by && m.from !== myId) addLog(`${m.by} loaded a link`, null, true); openSharedUrl(m.url, m.meta); break;
         case 'video-clear': sharedUrl = null; break;
@@ -1810,13 +1987,29 @@
     intentionallyLeft = true;
     clearTimeout(reconnectTimer); clearInterval(pingTimer); clearInterval(countdownTimer);
     clearInterval(intermissionTimer); clearInterval(ambilightTimer); ambilightTimer = null;
+    clearInterval(diagTimer); diagTimer = null; lastStreamDiag = '';
+    clearTimeout(skipTimerLeft); clearTimeout(skipTimerRight);
     $('screenWrap').style.boxShadow = ''; $('room').classList.remove('lights-off');
-    $('funDrawer').hidden = true; $('intermissionOverlay').hidden = true; predEls.clear();
-    stopStreaming(true); leaveVoice(); closeViewerPC(); closeXfer(); clearStage(); revokeSubUrl();
+    $('funDrawer').hidden = true; $('intermissionOverlay').hidden = true; $('mixerDrawer').hidden = true;
+    $('diagBox').hidden = true; $('diagBtn').setAttribute('aria-expanded', 'false');
+    $('funBtn').setAttribute('aria-expanded', 'false'); $('mixerToggleBtn').setAttribute('aria-expanded', 'false');
+    $('hostBtn').setAttribute('aria-expanded', 'false'); $('lightsBtn').setAttribute('aria-pressed', 'false');
+    $('lightsBtn').classList.remove('active'); $('ambilightBtn').classList.remove('active');
+    $('hpBtn').classList.remove('active'); $('hpBtn').setAttribute('aria-pressed', 'false');
+    $('readyBtn').classList.remove('active'); $('readyBtn').setAttribute('aria-pressed', 'false'); $('readyBtn').textContent = 'Ready?';
+    predEls.clear();
+    stopStreaming(true); leaveVoice(); closeViewerPC(); closeXfer(true); clearStage(); revokeSubUrl();
+    if (xferResultBlobUrl) { URL.revokeObjectURL(xferResultBlobUrl); xferResultBlobUrl = null; }
     clearTimeout(wakeTimer); $('wakeBanner').hidden = true;
     sync?.stop(); sync = null;
     if (ws) { const old = ws; ws = null; old.onopen = old.onmessage = old.onerror = old.onclose = null; try { old.close(); } catch {} }
-    sharedUrl = null; activeStream = null; peers = []; queue = []; watchlist = []; pollEls.clear(); myId = null; currentSubRawVtt = ''; currentLocalFile = null;
+    sharedUrl = null; activeStream = null; peers = []; queue = []; watchlist = []; pollEls.clear();
+    myId = null; isHost = false; currentSubRawVtt = ''; currentSubName = ''; subOffsetSec = 0;
+    currentLocalFile = null; offeredFile = null; pendingFileOffer = null; currentMediaKey = '';
+    bingoState = Array(9).fill(false); myHeadphones = false; voiceMuted = false; voiceDeafened = false;
+    localIsBuffering = false; pausedByAd = false; pausedByBuffer = false; lastShownState = null; lastSysText = '';
+    roomSettings = { hostId: null, lockControls: false, autoPauseBuffer: false, hasPassword: false };
+    locallyMutedPeers.clear(); peerVolumes.clear();
     $('room').hidden = true; $('lobby').hidden = false; $('hostDrawer').hidden = true;
     history.replaceState(null, '', location.pathname);
   }
@@ -1840,28 +2033,42 @@
   $('invite').onclick = shareInvite;
   $('copyInviteExt').onclick = () => { navigator.clipboard?.writeText(`${location.origin}/?room=${encodeURIComponent(roomCode)}`).then(() => toast('Invite link copied!')); };
 
-  $('readyBtn').onclick = () => { myReady = !myReady; $('readyBtn').classList.toggle('active', myReady); $('readyBtn').textContent = myReady ? 'Ready ✓' : 'Ready?'; send({ t: 'ready', ready: myReady }); };
-  $('funBtn').onclick = () => { $('funDrawer').hidden = !$('funDrawer').hidden; renderBingo(); };
-  $('closeFunDrawer').onclick = () => { $('funDrawer').hidden = true; };
-  $('lightsBtn').onclick = () => { const on = $('room').classList.toggle('lights-off'); $('lightsBtn').classList.toggle('active', on); };
+  const wirePwdToggle = (btnId, inputId) => {
+    const btn = $(btnId), inp = $(inputId);
+    if (!btn || !inp) return;
+    btn.onclick = () => {
+      const show = inp.type === 'password';
+      inp.type = show ? 'text' : 'password';
+      btn.textContent = show ? 'Hide' : 'Show';
+      btn.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+    };
+  };
+  wirePwdToggle('togglePwdBtn', 'roomPwd');
+  wirePwdToggle('toggleHostPwdBtn', 'setRoomPwd');
+
+  $('readyBtn').onclick = () => { myReady = !myReady; $('readyBtn').classList.toggle('active', myReady); $('readyBtn').setAttribute('aria-pressed', String(myReady)); $('readyBtn').textContent = myReady ? 'Ready ✓' : 'Ready?'; send({ t: 'ready', ready: myReady }); };
+  $('funBtn').onclick = () => { const open = $('funDrawer').hidden; $('funDrawer').hidden = !open; $('funBtn').setAttribute('aria-expanded', String(open)); if (open) renderBingo(); };
+  $('closeFunDrawer').onclick = () => { $('funDrawer').hidden = true; $('funBtn').setAttribute('aria-expanded', 'false'); };
+  $('lightsBtn').onclick = () => { const on = $('room').classList.toggle('lights-off'); $('lightsBtn').classList.toggle('active', on); $('lightsBtn').setAttribute('aria-pressed', String(on)); };
   $('ambilightBtn').onclick = toggleAmbilight;
   $('snapBtn').onclick = takeSnapshot;
   $('nightBumpBtn').onclick = () => send({ t: 'night-bump' });
-  document.querySelectorAll('[data-break]').forEach(b => { b.onclick = () => { send({ t: 'intermission', minutes: Number(b.dataset.break) }); $('funDrawer').hidden = true; }; });
+  document.querySelectorAll('[data-break]').forEach(b => { b.onclick = () => { send({ t: 'intermission', minutes: Number(b.dataset.break) }); $('funDrawer').hidden = true; $('funBtn').setAttribute('aria-expanded', 'false'); }; });
   $('endBreakBtn').onclick = () => send({ t: 'intermission', minutes: 0 });
   $('intermissionResumeBtn').onclick = () => send({ t: 'intermission', minutes: 0 });
   document.querySelectorAll('[data-sfx]').forEach(b => { b.onclick = () => send({ t: 'sfx', name: b.dataset.sfx }); });
   $('predSendBtn').onclick = () => { const t = $('predInput').value.trim(); if (!t) return; send({ t: 'prediction', text: t }); $('predInput').value = ''; };
   $('bingoResetBtn').onclick = () => send({ t: 'bingo-reset' });
   $('voiceFx').onchange = () => { applyVoiceFx($('voiceFx').value); toast(`Voice FX: ${$('voiceFx').selectedOptions[0].textContent}`); };
-  $('hostBtn').onclick = () => { $('hostDrawer').hidden = !$('hostDrawer').hidden; };
-  $('closeHostDrawer').onclick = () => { $('hostDrawer').hidden = true; };
+  $('hostBtn').onclick = () => { const open = $('hostDrawer').hidden; $('hostDrawer').hidden = !open; $('hostBtn').setAttribute('aria-expanded', String(open)); };
+  $('closeHostDrawer').onclick = () => { $('hostDrawer').hidden = true; $('hostBtn').setAttribute('aria-expanded', 'false'); };
   $('saveHostSettings').onclick = () => {
     send({ t: 'room-settings', lockControls: $('lockControls').checked, autoPauseBuffer: $('autoPauseBuffer').checked, password: $('setRoomPwd').value });
-    $('hostDrawer').hidden = true;
+    $('hostDrawer').hidden = true; $('hostBtn').setAttribute('aria-expanded', 'false');
   };
-  $('startCountdownBtn').onclick = () => { send({ t: 'countdown' }); $('hostDrawer').hidden = true; };
-  $('theaterBtn').onclick = () => { const on = $('room').classList.toggle('theater'); $('theaterBtn').classList.toggle('active', on); $('theaterBtn').textContent = on ? 'Exit theater' : 'Theater'; };
+  $('startCountdownBtn').onclick = () => { send({ t: 'countdown' }); $('hostDrawer').hidden = true; $('hostBtn').setAttribute('aria-expanded', 'false'); };
+  $('clearChatBtn').onclick = () => send({ t: 'chat-clear' });
+  $('theaterBtn').onclick = () => { const on = $('room').classList.toggle('theater'); $('theaterBtn').classList.toggle('active', on); $('theaterBtn').setAttribute('aria-pressed', String(on)); $('theaterBtn').textContent = on ? 'Exit theater' : 'Theater'; };
 
   // Chooser + Drawers
   $('btnLinkMode').onclick = () => showView('link');
@@ -1889,14 +2096,20 @@
   $('subBg').onchange = applySubtitleStyle;
   applySubtitleStyle();
 
-  // Send lossless copy via WebRTC DataChannel
+  // Send lossless copy via WebRTC DataChannel (snapshot offeredFile so swapping movies doesn't mismatch)
   $('sendCopyBtn').onclick = () => {
     if (!currentLocalFile) return toast('Pick a local movie first.');
-    if (currentLocalFile.size > 800 * 1024 * 1024) {
+    offeredFile = currentLocalFile;
+    if (offeredFile.size > 800 * 1024 * 1024) {
       toast('Warning: large file (>800 MB) — may fill mobile browser RAM.');
     }
-    send({ t: 'file-offer', name: currentLocalFile.name, size: currentLocalFile.size, mime: currentLocalFile.type || 'video/mp4' });
+    send({ t: 'file-offer', name: offeredFile.name, size: offeredFile.size, mime: offeredFile.type || 'video/mp4' });
     toast('Offered file copy to room!');
+  };
+  $('xferCancelBtn').onclick = () => {
+    closeXfer(false);
+    $('xferText').textContent = 'Transfer cancelled.';
+    $('xferCancelBtn').hidden = true;
   };
 
   // Picture-in-Picture
@@ -1926,6 +2139,7 @@
   $('hpBtn').onclick = () => {
     myHeadphones = !myHeadphones;
     $('hpBtn').classList.toggle('active', myHeadphones);
+    $('hpBtn').setAttribute('aria-pressed', String(myHeadphones));
     send({ t: 'voice-state', inVoice, muted: voiceMuted, headphones: myHeadphones });
   };
   $('vocalEq').onchange = () => {
@@ -1974,8 +2188,41 @@
     for (const id of voicePCs.keys()) applyVoiceOutputGain(id);
     toast(voiceDeafened ? 'Deafened (mic + friends muted)' : 'Audio restored');
   };
-  $('mixerToggleBtn').onclick = () => { $('mixerDrawer').hidden = !$('mixerDrawer').hidden; if (!$('mixerDrawer').hidden) { populateOutputDevices(); renderPerPeerVols(); } };
-  $('closeMixerBtn').onclick = () => { $('mixerDrawer').hidden = true; };
+  $('mixerToggleBtn').onclick = () => {
+    const open = $('mixerDrawer').hidden;
+    $('mixerDrawer').hidden = !open;
+    $('mixerToggleBtn').setAttribute('aria-expanded', String(open));
+    if (open) { populateOutputDevices(); renderPerPeerVols(); updateDiagBox(); }
+  };
+  $('closeMixerBtn').onclick = () => { $('mixerDrawer').hidden = true; $('mixerToggleBtn').setAttribute('aria-expanded', 'false'); };
+
+  $('micTestBtn').onclick = () => {
+    if (!inVoice) return toast('Join Voice first to hear your processed mic & Voice FX.');
+    if (micTestActive) return stopMicTest();
+    const ctx = ensureAudioCtx();
+    if (!ctx || !micGainNode) return toast('Audio engine not ready yet.');
+    try {
+      micTestGain = ctx.createGain();
+      micTestGain.gain.value = 0.85;
+      micGainNode.connect(micTestGain);
+      micTestGain.connect(ctx.destination);
+      micTestActive = true;
+      $('micTestBtn').textContent = 'Stop Mic Test';
+      $('micTestBtn').classList.add('active');
+      toast('Headphones recommended during Mic Test!');
+    } catch {}
+  };
+
+  $('diagBtn').onclick = () => {
+    const open = $('diagBox').hidden;
+    $('diagBox').hidden = !open;
+    $('diagBtn').setAttribute('aria-expanded', String(open));
+    clearInterval(diagTimer);
+    if (open) {
+      updateDiagBox();
+      diagTimer = setInterval(updateDiagBox, 1000);
+    }
+  };
 
   $('pttMode').onchange = () => { $('pttBtn').hidden = !$('pttMode').checked || !inVoice; pttActive = false; applyMicEnabled(); };
   const setPtt = on => { pttActive = on; $('pttBtn').classList.toggle('ptt-holding', on); applyMicEnabled(); };
@@ -2066,6 +2313,7 @@
   $('dropTsBtn').onclick = () => {
     tagCurrentTimestamp = !tagCurrentTimestamp;
     $('dropTsBtn').classList.toggle('active', tagCurrentTimestamp);
+    $('dropTsBtn').setAttribute('aria-pressed', String(tagCurrentTimestamp));
     if (tagCurrentTimestamp) toast('Next message tags current timestamp!');
   };
   const sendChat = () => {
@@ -2086,9 +2334,51 @@
   $('log').addEventListener('scroll', () => { const l = $('log'); if (l.scrollHeight - l.scrollTop - l.clientHeight < 48) $('unreadBadge').hidden = true; });
   for (const r of REACTIONS) { const b = document.createElement('button'); b.textContent = r; b.onclick = () => send({ t: 'chat', text: r }); $('reacts').append(b); }
 
-  // Desktop keyboard shortcuts + Push-to-Talk key (V)
+  // Drag-and-drop video or subtitle file directly onto the stage
+  const screenWrap = $('screenWrap');
+  screenWrap.addEventListener('dragover', e => {
+    if ($('room').hidden) return;
+    e.preventDefault();
+    screenWrap.classList.add('drag-over');
+  });
+  screenWrap.addEventListener('dragleave', () => screenWrap.classList.remove('drag-over'));
+  screenWrap.addEventListener('drop', async e => {
+    screenWrap.classList.remove('drag-over');
+    if ($('room').hidden) return;
+    const f = e.dataTransfer?.files?.[0];
+    if (!f) return;
+    e.preventDefault();
+    if (/\.(srt|vtt)$/i.test(f.name)) {
+      try {
+        const raw = await f.text();
+        currentSubRawVtt = /\.srt$/i.test(f.name) ? srtToVtt(raw) : raw;
+        currentSubName = f.name; subOffsetSec = 0;
+        applyCurrentSubtitles();
+        if (currentSubRawVtt.length < 210000) send({ t: 'subtitle-share', name: f.name, vtt: currentSubRawVtt });
+        toast(`Subtitles loaded & shared: ${f.name}`);
+      } catch { toast('Could not read subtitle file.'); }
+    } else if (f.type.startsWith('video/') || /\.(mp4|webm|mov|m4v|mkv|avi)$/i.test(f.name)) {
+      if (sharedUrl) send({ t: 'video-clear' }); sharedUrl = null;
+      playDirectOrHls(null, false, v => {
+        const d = Number.isFinite(v.duration) ? v.duration : 0;
+        send({ t: 'file-info', duration: d });
+        send({ t: 'chat', text: `loaded local copy: ${f.name} (${fmtTime(d)})` });
+      }, true, f, f.name);
+    } else {
+      toast('Drop a video file (.mp4/.webm) or subtitle (.srt/.vtt).');
+    }
+  });
+
+  // Desktop keyboard shortcuts + Push-to-Talk key (V) + Escape to close drawers
   document.addEventListener('keydown', e => {
     if ($('room').hidden) return;
+    if (e.key === 'Escape') {
+      $('funDrawer').hidden = true; $('funBtn').setAttribute('aria-expanded', 'false');
+      $('mixerDrawer').hidden = true; $('mixerToggleBtn').setAttribute('aria-expanded', 'false');
+      $('hostDrawer').hidden = true; $('hostBtn').setAttribute('aria-expanded', 'false');
+      $('pollCreator').hidden = true;
+      return;
+    }
     const tag = document.activeElement?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || document.activeElement?.isContentEditable || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key.toLowerCase() === 'v' && inVoice && $('pttMode').checked && !e.repeat) { setPtt(true); return; }
@@ -2103,10 +2393,16 @@
   });
 
   document.addEventListener('visibilitychange', () => {
+    if (document.hidden && player && Number.isFinite(player.currentTime)) saveProgress(player.currentTime, true);
     if (!document.hidden && !$('room').hidden) {
       awake();
       if (!ws || ws.readyState === WebSocket.CLOSED) connect();
       else { sync?.ping(); if (mode === 'link' || mode === 'local-sync') sync?.resync(); }
     }
   });
+
+  // Register lightweight PWA Service Worker (HTTPS or localhost only).
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
 })();

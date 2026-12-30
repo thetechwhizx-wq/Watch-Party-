@@ -35,7 +35,10 @@
 
       <div class="field">
         <label for="roomPwd">Password (optional)</label>
-        <input id="roomPwd" type="text" placeholder="Only if room is locked" maxlength="64">
+        <div class="pwd-row">
+          <input id="roomPwd" type="password" placeholder="Only if room is locked" maxlength="64" autocomplete="off">
+          <button id="togglePwdBtn" class="small ghost" type="button" aria-label="Show password">Show</button>
+        </div>
       </div>
 
       <div class="lobby-actions">
@@ -60,11 +63,11 @@
         <span id="syncPill" class="status-pill" hidden><span class="dot"></span><span id="syncText">—</span></span>
       </div>
       <div class="topbar-right">
-        <button id="readyBtn" class="small ghost">Ready?</button>
-        <button id="funBtn" class="small ghost">Fun ▾</button>
-        <button id="lightsBtn" class="small ghost" title="Dim surrounding UI">💡</button>
-        <button id="hostBtn" class="small ghost" hidden>Host</button>
-        <button id="theaterBtn" class="small ghost">Theater</button>
+        <button id="readyBtn" class="small ghost" aria-pressed="false">Ready?</button>
+        <button id="funBtn" class="small ghost" aria-expanded="false" aria-controls="funDrawer">Fun ▾</button>
+        <button id="lightsBtn" class="small ghost" title="Dim surrounding UI" aria-label="Toggle lights off mode" aria-pressed="false">💡</button>
+        <button id="hostBtn" class="small ghost" hidden aria-expanded="false" aria-controls="hostDrawer">Host</button>
+        <button id="theaterBtn" class="small ghost" aria-pressed="false">Theater</button>
         <button id="invite" class="small primary">Invite</button>
         <button id="leave" class="small ghost">Leave</button>
       </div>
@@ -82,7 +85,10 @@
           <label class="toggle"><input type="checkbox" id="lockControls"> Only host can pause/skip/change video</label>
           <label class="toggle"><input type="checkbox" id="autoPauseBuffer"> Auto-pause when a friend buffers</label>
           <div class="row">
-            <input id="setRoomPwd" type="text" placeholder="Room password (blank = open)" maxlength="64">
+            <div class="pwd-row" style="flex:1">
+              <input id="setRoomPwd" type="password" placeholder="Room password (blank = open)" maxlength="64" autocomplete="new-password">
+              <button id="toggleHostPwdBtn" class="small ghost" type="button" aria-label="Show room password">Show</button>
+            </div>
             <button id="saveHostSettings" class="small primary">Save</button>
             <button id="startCountdownBtn" class="small">3-2-1 Play</button>
           </div>
@@ -136,8 +142,8 @@
 
         <div class="screen-wrap" id="screenWrap">
           <div id="stageBadge" class="stage-badge" hidden></div>
-          <div id="stageHud" class="stage-hud" hidden></div>
-          <div id="fsChatToast" class="fs-chat-toast" hidden></div>
+          <div id="stageHud" class="stage-hud" role="status" aria-live="polite" hidden></div>
+          <div id="fsChatToast" class="fs-chat-toast" aria-live="polite" hidden></div>
           <div id="skipFlashLeft" class="skip-flash left" hidden>↺ -10s</div>
           <div id="skipFlashRight" class="skip-flash right" hidden>+10s ↻</div>
           <div id="floatLayer" class="float-layer" aria-hidden="true"></div>
@@ -201,7 +207,7 @@
             <button id="voiceJoinBtn" class="small primary">🎙 Join Voice</button>
             <button id="voiceMuteBtn" class="small ghost" hidden>Mute</button>
             <button id="voiceDeafenBtn" class="small ghost" hidden title="Mute your mic and all friends">Deafen</button>
-            <button id="hpBtn" class="small ghost" hidden title="Toggle headphones badge">🎧</button>
+            <button id="hpBtn" class="small ghost" hidden title="Toggle headphones badge" aria-label="Toggle headphones badge" aria-pressed="false">🎧</button>
             <button id="pttBtn" class="small ghost" hidden title="Hold to talk (or hold V)">Hold Talk</button>
           </div>
           <div class="audio-group">
@@ -216,7 +222,7 @@
               <input id="movieBoost" type="range" min="1" max="3.5" step="0.1" value="1.2">
               <strong id="movieBoostVal">120%</strong>
             </label>
-            <button id="mixerToggleBtn" class="small ghost" title="Open Voice & Audio Mixer">⚙ Audio</button>
+            <button id="mixerToggleBtn" class="small ghost" title="Open Voice & Audio Mixer" aria-expanded="false" aria-controls="mixerDrawer">⚙ Audio</button>
           </div>
         </div>
 
@@ -285,6 +291,11 @@
                 <label class="toggle"><input type="checkbox" id="optAgc"> Auto-gain</label>
               </div>
               <div id="perPeerVols" class="per-peer-vols"></div>
+              <div class="row" style="justify-content:space-between;border-top:1px solid var(--border);padding-top:8px">
+                <button id="micTestBtn" class="small ghost" type="button">Test Mic (Self-Hear)</button>
+                <button id="diagBtn" class="small ghost" type="button" aria-expanded="false" aria-controls="diagBox">Diagnostics</button>
+              </div>
+              <pre id="diagBox" class="diag-box" hidden></pre>
             </div>
           </div>
         </div>
@@ -423,6 +434,7 @@
                 <button id="xferAcceptBtn" class="small primary" hidden>Accept</button>
                 <button id="xferPlayBtn" class="small primary" hidden>Play now</button>
                 <button id="xferSaveBtn" class="small ghost" hidden>Save</button>
+                <button id="xferCancelBtn" class="small danger" hidden>Cancel</button>
               </div>
             </div>
             <div id="xferBarWrap" class="progress-bar-wrap" hidden><div id="xferBarFill" class="progress-bar-fill"></div></div>
@@ -449,7 +461,10 @@
         <div class="card chat-card">
           <div class="card-title">
             <span>Chat &amp; reactions</span>
-            <span id="unreadBadge" class="peer-tag ok" hidden></span>
+            <span class="row" style="gap:6px">
+              <span id="unreadBadge" class="peer-tag ok" hidden></span>
+              <button id="clearChatBtn" class="kick-btn" type="button" hidden title="Clear room chat (host)">Clear</button>
+            </span>
           </div>
           <div id="log"></div>
           <div id="pollCreator" class="panel" style="padding:8px;background:var(--surface-2)" hidden>
@@ -463,8 +478,8 @@
           <div id="reacts" class="reacts"></div>
           <div class="chat-input">
             <button id="pollOpenBtn" class="small ghost" title="Create a poll">Poll</button>
-            <button id="dropTsBtn" class="small ghost" title="Tag current movie timestamp">⏱</button>
-            <input id="msg" placeholder="Message…" maxlength="400" enterkeyhint="send">
+            <button id="dropTsBtn" class="small ghost" title="Tag current movie timestamp" aria-label="Tag current movie timestamp" aria-pressed="false">⏱</button>
+            <input id="msg" placeholder="Message…" maxlength="400" enterkeyhint="send" aria-label="Chat message">
             <button id="say" class="primary">Send</button>
           </div>
         </div>
@@ -473,7 +488,7 @@
   </main>
 
   <div id="audioSink" hidden></div>
-  <div id="toast" hidden></div>
+  <div id="toast" role="status" aria-live="polite" hidden></div>
 
   <script src="/sync.js"></script>
   <script src="/app.js"></script>

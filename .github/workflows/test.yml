@@ -28,6 +28,7 @@ jobs:
           node --check extension/content.js
           node --check extension/popup.js
           node --check web/app.js
+          node --check web/sw.js
           node --check android/app/src/main/assets/agent.js
 
       - name: Run smoke tests

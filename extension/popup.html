@@ -9,8 +9,8 @@
       margin: 0;
       padding: 14px;
       font: 13px/1.4 system-ui, -apple-system, sans-serif;
-      background: #0f0c1d;
-      color: #f3efff;
+      background: #0b0d12;
+      color: #f4f6fa;
     }
     h1 {
       margin: 0 0 10px;
@@ -23,13 +23,12 @@
       width: 9px;
       height: 9px;
       border-radius: 999px;
-      background: #ffc857;
-      box-shadow: 0 0 10px rgba(255,200,87,0.7);
+      background: #f5c451;
     }
     label {
       display: block;
       font-size: 11px;
-      color: #a69ec9;
+      color: #98a2b7;
       margin: 8px 0 3px;
       text-transform: uppercase;
       letter-spacing: 0.04em;
@@ -39,34 +38,34 @@
       font: inherit;
       border-radius: 9px;
       padding: 8px 10px;
-      border: 1px solid #332c58;
-      background: #1a1530;
-      color: #f3efff;
+      border: 1px solid rgba(255,255,255,0.12);
+      background: #181c26;
+      color: #f4f6fa;
     }
     input:focus {
       outline: none;
-      border-color: #ffc857;
+      border-color: #f5c451;
     }
     button {
       cursor: pointer;
       text-align: left;
       margin-top: 6px;
-      background: #241e42;
+      background: #232838;
       transition: background 0.15s;
     }
-    button:hover { background: #302857; }
+    button:hover { background: #2c3347; }
     button.primary {
-      background: #ffc857;
-      color: #17132b;
+      background: #f5c451;
+      color: #101319;
       border: 0;
       font-weight: 700;
       text-align: center;
     }
-    button.primary:hover { background: #ffd377; }
+    button.primary:hover { background: #ffd26e; }
     button.danger {
-      background: rgba(248,113,113,0.16);
-      border-color: rgba(248,113,113,0.4);
-      color: #fecaca;
+      background: rgba(244,63,94,0.14);
+      border-color: rgba(244,63,94,0.35);
+      color: #fecdd3;
       text-align: center;
     }
     .row {
@@ -77,17 +76,17 @@
     #status {
       margin: 10px 0 4px;
       font-size: 12px;
-      color: #a69ec9;
+      color: #98a2b7;
     }
     .vid-sub {
       display: block;
       font-size: 11px;
-      color: #a69ec9;
+      color: #98a2b7;
       font-weight: 400;
     }
     hr {
       border: 0;
-      border-top: 1px solid #2b244b;
+      border-top: 1px solid rgba(255,255,255,0.085);
       margin: 10px 0 4px;
     }
     [hidden] { display: none !important; }
@@ -112,6 +111,9 @@
       <input id="name" placeholder="Guest">
     </div>
   </div>
+
+  <label for="password">Room password (optional)</label>
+  <input id="password" type="password" placeholder="Only if room is locked">
 
   <hr>
   <p id="status">Scanning frames for videos…</p>
