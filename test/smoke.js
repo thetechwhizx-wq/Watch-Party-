@@ -277,6 +277,26 @@ async function testServer() {
     const xSig = await friendRejoin.next(m => m.t === 'xfer-signal');
     assert.strictEqual(xSig.from, hostWelcome.id);
 
+    // Fun movie-night features: intermission, sfx, blurred prediction, bingo, night counter
+    host.sendJson({ t: 'intermission', minutes: 5 });
+    const im = await friendRejoin.next(m => m.t === 'intermission');
+    assert.strictEqual(im.minutes, 5);
+    host.sendJson({ t: 'sfx', name: 'dun' });
+    const sfx = await friendRejoin.next(m => m.t === 'sfx');
+    assert.strictEqual(sfx.name, 'dun');
+    host.sendJson({ t: 'prediction', text: 'He was the ghost' });
+    const pred = await friendRejoin.next(m => m.t === 'prediction');
+    assert.strictEqual(pred.prediction.revealed, false);
+    friendRejoin.sendJson({ t: 'prediction-reveal', id: pred.prediction.id });
+    const rev = await host.next(m => m.t === 'prediction' && m.prediction.revealed);
+    assert.ok(rev, 'Prediction should reveal');
+    host.sendJson({ t: 'bingo-toggle', idx: 4 });
+    const bg = await friendRejoin.next(m => m.t === 'bingo');
+    assert.strictEqual(bg.bingo[4], true);
+    host.sendJson({ t: 'night-bump' });
+    const nt = await friendRejoin.next(m => m.t === 'nights');
+    assert.strictEqual(nt.nights, 2);
+
     // Host room settings: password blocks unauthorized joiner
     host.sendJson({ t: 'room-settings', lockControls: false, password: 'secret' });
     const badJoin = await connectWs(port);

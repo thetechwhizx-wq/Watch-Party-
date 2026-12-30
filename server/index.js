@@ -51,6 +51,8 @@ function flushStore() {
         watchlist: r.watchlist.slice(0, 50),
         polls: r.polls.slice(-10),
         chatHistory: r.chatHistory.slice(-50),
+        predictions: r.predictions.slice(-10),
+        nights: r.nights || 1,
         updatedAt: Date.now()
       });
     }
@@ -154,7 +156,11 @@ function getOrCreateRoom(code) {
       queue: Array.isArray(saved.queue) ? saved.queue.slice(0, 30) : [],
       watchlist: Array.isArray(saved.watchlist) ? saved.watchlist.slice(0, 50) : [],
       polls: Array.isArray(saved.polls) ? saved.polls.slice(-10) : [],
+      predictions: Array.isArray(saved.predictions) ? saved.predictions.slice(-10) : [],
       chatHistory: Array.isArray(saved.chatHistory) ? saved.chatHistory.slice(-50) : [],
+      bingo: Array(9).fill(false),
+      nights: Number(saved.nights) > 0 ? Number(saved.nights) : 1,
+      intermissionUntil: 0,
       subtitle: null,
       stream: null,
       seq: 0
@@ -204,7 +210,9 @@ function removePeerFromRoom(room, peerId, silent = false) {
       queue: room.queue.slice(0, 30),
       watchlist: room.watchlist.slice(0, 50),
       polls: room.polls.slice(-10),
+      predictions: room.predictions.slice(-10),
       chatHistory: room.chatHistory.slice(-50),
+      nights: room.nights || 1,
       updatedAt: Date.now()
     });
     scheduleSave();
@@ -378,6 +386,10 @@ wss.on('connection', ws => {
         queue: room.queue,
         watchlist: room.watchlist,
         polls: room.polls,
+        predictions: room.predictions,
+        bingo: room.bingo,
+        nights: room.nights || 1,
+        intermissionUntil: room.intermissionUntil > Date.now() ? room.intermissionUntil : 0,
         chatHistory: room.chatHistory.slice(-25),
         subtitle: room.subtitle ? { name: room.subtitle.name, by: room.subtitle.by, vtt: room.subtitle.vtt } : null,
         stream: room.stream,
@@ -409,7 +421,7 @@ wss.on('connection', ws => {
     }
 
     if (type === 'room-settings') {
-      if (++counts.general > 10) return;
+      if (++counts.general > 60) return;
       if (room.hostId !== peerId) return;
       if (typeof message.lockControls === 'boolean') room.lockControls = message.lockControls;
       if (typeof message.autoPauseBuffer === 'boolean') room.autoPauseBuffer = message.autoPauseBuffer;
@@ -420,7 +432,7 @@ wss.on('connection', ws => {
     }
 
     if (type === 'kick') {
-      if (++counts.general > 10) return;
+      if (++counts.general > 60) return;
       if (room.hostId !== peerId) return;
       const targetId = clean(message.targetId, 32);
       if (!targetId || targetId === peerId) return;
@@ -581,9 +593,76 @@ wss.on('connection', ws => {
     }
 
     if (type === 'file-info') {
-      if (++counts.general > 15) return;
+      if (++counts.general > 60) return;
       peer.fileDuration = Number.isFinite(message.duration) && message.duration > 0 ? Math.round(message.duration) : 0;
       broadcastPeers(room);
+      return;
+    }
+
+    // Fun feature: Intermission / Snack Break countdown
+    if (type === 'intermission') {
+      if (++counts.general > 20) return;
+      const minutes = Math.min(30, Math.max(0, Number(message.minutes) || 0));
+      room.intermissionUntil = minutes > 0 ? Date.now() + minutes * 60000 : 0;
+      broadcast(room, { t: 'intermission', until: room.intermissionUntil, minutes, byName: peer.name });
+      return;
+    }
+
+    // Fun feature: Soundboard synthesized cue relay
+    if (type === 'sfx') {
+      if (++counts.general > 25) return;
+      const name = clean(message.name, 20);
+      if (!['dun', 'rimshot', 'pop', 'cheer'].includes(name)) return;
+      broadcast(room, { t: 'sfx', name, byName: peer.name });
+      return;
+    }
+
+    // Fun feature: Blurred plot-twist prediction cards
+    if (type === 'prediction') {
+      if (++counts.general > 20) return;
+      const text = clean(message.text, 200).trim();
+      if (!text) return;
+      const pred = { id: safeId(4), by: peer.name, text, revealed: false, at: Date.now() };
+      room.predictions.push(pred);
+      if (room.predictions.length > 10) room.predictions.shift();
+      scheduleSave();
+      broadcast(room, { t: 'prediction', prediction: pred });
+      return;
+    }
+
+    if (type === 'prediction-reveal') {
+      if (++counts.general > 20) return;
+      const pred = room.predictions.find(p => p.id === clean(message.id, 16));
+      if (!pred) return;
+      pred.revealed = true;
+      scheduleSave();
+      broadcast(room, { t: 'prediction', prediction: pred });
+      return;
+    }
+
+    // Fun feature: Synced 3x3 Movie Trope Bingo board
+    if (type === 'bingo-toggle') {
+      if (++counts.general > 30) return;
+      const idx = Number(message.idx);
+      if (!Number.isInteger(idx) || idx < 0 || idx > 8) return;
+      room.bingo[idx] = !room.bingo[idx];
+      broadcast(room, { t: 'bingo', bingo: room.bingo, byName: peer.name, idx });
+      return;
+    }
+
+    if (type === 'bingo-reset') {
+      if (++counts.general > 15) return;
+      room.bingo = Array(9).fill(false);
+      broadcast(room, { t: 'bingo', bingo: room.bingo, byName: peer.name, reset: true });
+      return;
+    }
+
+    // Fun feature: Movie night streak bump
+    if (type === 'night-bump') {
+      if (++counts.general > 60) return;
+      room.nights = (room.nights || 1) + 1;
+      scheduleSave();
+      broadcast(room, { t: 'nights', nights: room.nights });
       return;
     }
 
@@ -661,7 +740,7 @@ wss.on('connection', ws => {
     }
 
     if (type === 'stream-start') {
-      if (++counts.general > 10) return;
+      if (++counts.general > 80) return;
       const mode = message.mode === 'screen' ? 'screen' : 'file';
       const title = clean(message.title, 140).trim() || (mode === 'screen' ? 'Shared Screen' : 'Local Video');
       const duration = Number.isFinite(message.duration) && message.duration > 0 ? message.duration : 0;
@@ -674,7 +753,7 @@ wss.on('connection', ws => {
     }
 
     if (type === 'stream-stop') {
-      if (++counts.general > 10) return;
+      if (++counts.general > 80) return;
       if (!room.stream || room.stream.hostId !== peerId) return;
       const title = room.stream.title;
       room.stream = null;

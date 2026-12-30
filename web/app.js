@@ -1277,6 +1277,9 @@
       try {
         const src = ctx.createMediaStreamSource(rawMicStream);
         const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 80;
+        micFxFilter = ctx.createBiquadFilter(); micFxFilter.type = 'allpass';
+        micFxLow = ctx.createBiquadFilter(); micFxLow.type = 'lowshelf'; micFxLow.frequency.value = 260; micFxLow.gain.value = 0;
+        micFxHigh = ctx.createBiquadFilter(); micFxHigh.type = 'highshelf'; micFxHigh.frequency.value = 1800; micFxHigh.gain.value = 0;
         const comp = ctx.createDynamicsCompressor();
         comp.threshold.value = -22; comp.ratio.value = 3.5; comp.knee.value = 20; comp.attack.value = 0.006; comp.release.value = 0.15;
         micGainNode = ctx.createGain(); micGainNode.gain.value = myMicGainVal;
@@ -1284,10 +1287,14 @@
         micBuf = new Uint8Array(micAnalyser.frequencyBinCount);
         micDestNode = ctx.createMediaStreamDestination();
         src.connect(hp);
-        hp.connect(comp);
+        hp.connect(micFxFilter);
+        micFxFilter.connect(micFxLow);
+        micFxLow.connect(micFxHigh);
+        micFxHigh.connect(comp);
         comp.connect(micAnalyser);
         comp.connect(micGainNode);
         micGainNode.connect(micDestNode);
+        applyVoiceFx($('voiceFx')?.value || 'normal');
         voiceStream = micDestNode.stream;
       } catch {
         voiceStream = rawMicStream;
@@ -1469,6 +1476,173 @@
     }
   }
 
+  // Fun movie-night features state
+  const BINGO_TROPES = [
+    'Jump scare', 'Plot twist', 'Slow-mo walk',
+    'Phone dies', 'Villain speech', 'Someone cries',
+    'Car chase', 'Fake-out death', 'Happy ending'
+  ];
+  let bingoState = Array(9).fill(false);
+  const predEls = new Map();
+  let intermissionTimer = null, ambilightTimer = null;
+  let micFxFilter = null, micFxLow = null, micFxHigh = null, micFxRingOsc = null, micFxRingGain = null;
+
+  function spawnConfetti() {
+    const layer = $('confettiLayer'); if (!layer) return;
+    const colors = ['#f5c451', '#2dd4a0', '#f43f5e', '#60a5fa', '#c084fc'];
+    for (let i = 0; i < 28; i++) {
+      const p = document.createElement('span'); p.className = 'confetti-piece';
+      p.style.left = `${Math.random() * 100}%`;
+      p.style.background = colors[i % colors.length];
+      p.style.animationDelay = `${Math.random() * 0.4}s`;
+      p.style.animationDuration = `${1.4 + Math.random() * 0.8}s`;
+      layer.append(p);
+      setTimeout(() => p.remove(), 2500);
+    }
+  }
+
+  function playSynthSfx(name) {
+    if ($('sfxMute')?.checked) return;
+    const ctx = ensureAudioCtx(); if (!ctx) return;
+    const now = ctx.currentTime;
+    const playTone = (freq, start, dur, type = 'triangle', vol = 0.16) => {
+      const o = ctx.createOscillator(); const g = ctx.createGain();
+      o.type = type; o.frequency.setValueAtTime(freq, now + start);
+      g.gain.setValueAtTime(vol, now + start);
+      g.gain.exponentialRampToValueAtTime(0.001, now + start + dur);
+      o.connect(g); g.connect(ctx.destination);
+      o.start(now + start); o.stop(now + start + dur + 0.02);
+    };
+    if (name === 'dun') {
+      playTone(146.8, 0, 0.35, 'sawtooth', 0.14);
+      playTone(138.6, 0.32, 0.35, 'sawtooth', 0.14);
+      playTone(98.0, 0.65, 0.9, 'sawtooth', 0.18);
+    } else if (name === 'rimshot') {
+      playTone(220, 0, 0.09, 'square', 0.1);
+      playTone(150, 0.16, 0.11, 'triangle', 0.16);
+      playTone(900, 0.34, 0.35, 'sawtooth', 0.03);
+    } else if (name === 'pop') {
+      const o = ctx.createOscillator(); const g = ctx.createGain();
+      o.frequency.setValueAtTime(180, now); o.frequency.exponentialRampToValueAtTime(720, now + 0.08);
+      g.gain.setValueAtTime(0.22, now); g.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+      o.connect(g); g.connect(ctx.destination); o.start(now); o.stop(now + 0.1);
+    } else if (name === 'cheer') {
+      [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => playTone(f, i * 0.07, 0.45, 'triangle', 0.1));
+    }
+  }
+
+  function applyIntermission(until, byName = '') {
+    clearInterval(intermissionTimer);
+    const ov = $('intermissionOverlay');
+    if (!until || until <= Date.now()) { ov.hidden = true; return; }
+    ov.hidden = false;
+    $('intermissionBy').textContent = byName ? `Started by ${byName}` : '';
+    if (player && !player.paused) player.pause?.();
+    const tick = () => {
+      const leftSec = Math.ceil((until - Date.now()) / 1000);
+      if (leftSec <= 0) { clearInterval(intermissionTimer); ov.hidden = true; toast('Snack break over!'); return; }
+      $('intermissionClock').textContent = fmtTime(leftSec);
+    };
+    tick();
+    intermissionTimer = setInterval(tick, 500);
+  }
+
+  function renderPrediction(pred) {
+    if (!pred?.id) return;
+    let card = predEls.get(pred.id);
+    if (!card) { card = document.createElement('div'); card.className = 'pred-card'; predEls.set(pred.id, card); $('log').append(card); $('log').scrollTop = $('log').scrollHeight; }
+    card.replaceChildren();
+    const head = document.createElement('div'); head.className = 'panel-head';
+    const title = document.createElement('strong'); title.textContent = `🔮 ${pred.by}'s prediction`;
+    head.append(title);
+    if (!pred.revealed) {
+      const rev = document.createElement('button'); rev.className = 'small ghost'; rev.textContent = 'Reveal';
+      rev.onclick = () => send({ t: 'prediction-reveal', id: pred.id });
+      head.append(rev);
+    }
+    const body = document.createElement('div');
+    body.className = pred.revealed ? 'pred-text' : 'pred-text blurred';
+    body.textContent = pred.text;
+    if (!pred.revealed) body.onclick = () => send({ t: 'prediction-reveal', id: pred.id });
+    card.append(head, body);
+  }
+
+  function hasBingoLine(arr) {
+    const lines = [[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]];
+    return lines.some(([a,b,c]) => arr[a] && arr[b] && arr[c]);
+  }
+  function renderBingo() {
+    const grid = $('bingoGrid'); if (!grid) return;
+    grid.replaceChildren();
+    BINGO_TROPES.forEach((label, idx) => {
+      const b = document.createElement('button');
+      b.className = bingoState[idx] ? 'bingo-cell hit' : 'bingo-cell';
+      b.textContent = label;
+      b.onclick = () => send({ t: 'bingo-toggle', idx });
+      grid.append(b);
+    });
+  }
+
+  function takeSnapshot() {
+    const v = player instanceof HTMLVideoElement ? player : viewerVideoEl;
+    if (!v || !v.videoWidth) return toast('Play a local or streamed video first (YouTube blocks screenshots).');
+    try {
+      const c = document.createElement('canvas');
+      c.width = v.videoWidth; c.height = v.videoHeight;
+      const g = c.getContext('2d');
+      g.drawImage(v, 0, 0, c.width, c.height);
+      const barH = Math.max(36, Math.round(c.height * 0.065));
+      g.fillStyle = 'rgba(11,13,18,0.82)'; g.fillRect(0, c.height - barH, c.width, barH);
+      g.fillStyle = '#f5c451'; g.font = `700 ${Math.round(barH * 0.45)}px system-ui, sans-serif`;
+      g.fillText(`Watch Party · Room ${roomCode} · ${fmtTime(v.currentTime || 0)}`, 18, c.height - Math.round(barH * 0.32));
+      const a = document.createElement('a'); a.download = `watchparty-${roomCode}-${Math.round(v.currentTime || 0)}s.png`; a.href = c.toDataURL('image/png'); a.click();
+      toast('Snapshot saved!');
+    } catch { toast('Cannot capture cross-origin video frames.'); }
+  }
+
+  function applyVoiceFx(preset = 'normal') {
+    if (!micFxLow || !micFxHigh || !micFxFilter || !audioCtx) return;
+    const now = audioCtx.currentTime;
+    micFxLow.gain.setTargetAtTime(0, now, 0.05);
+    micFxHigh.gain.setTargetAtTime(0, now, 0.05);
+    micFxFilter.type = 'allpass';
+    if (micFxRingGain) micFxRingGain.gain.setTargetAtTime(0, now, 0.05);
+    if (preset === 'radio') {
+      micFxFilter.type = 'bandpass'; micFxFilter.frequency.setTargetAtTime(1400, now, 0.05); micFxFilter.Q.setTargetAtTime(2.5, now, 0.05);
+    } else if (preset === 'deep') {
+      micFxLow.gain.setTargetAtTime(11, now, 0.05); micFxHigh.gain.setTargetAtTime(-8, now, 0.05);
+    } else if (preset === 'bright') {
+      micFxLow.gain.setTargetAtTime(-10, now, 0.05); micFxHigh.gain.setTargetAtTime(10, now, 0.05);
+    } else if (preset === 'robot' && micFxRingGain) {
+      micFxRingGain.gain.setTargetAtTime(0.6, now, 0.05);
+    }
+  }
+
+  function toggleAmbilight() {
+    const btn = $('ambilightBtn');
+    if (ambilightTimer) {
+      clearInterval(ambilightTimer); ambilightTimer = null;
+      $('screenWrap').style.boxShadow = '';
+      btn.classList.remove('active');
+      return;
+    }
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return toast('Reduced motion is enabled.');
+    btn.classList.add('active');
+    const c = document.createElement('canvas'); c.width = 8; c.height = 8;
+    const g = c.getContext('2d', { willReadFrequently: true });
+    ambilightTimer = setInterval(() => {
+      const v = player instanceof HTMLVideoElement ? player : viewerVideoEl;
+      if (!v || v.paused || !v.videoWidth) return;
+      try {
+        g.drawImage(v, 0, 0, 8, 8);
+        const d = g.getImageData(0, 0, 8, 8).data;
+        let r = 0, gr = 0, b = 0, n = d.length / 4;
+        for (let i = 0; i < d.length; i += 4) { r += d[i]; gr += d[i+1]; b += d[i+2]; }
+        $('screenWrap').style.boxShadow = `0 0 42px rgba(${Math.round(r/n)},${Math.round(gr/n)},${Math.round(b/n)},0.45)`;
+      } catch {}
+    }, 1000);
+  }
+
   // ---------- WebSocket Connection ----------
 
   function connect() {
@@ -1499,17 +1673,32 @@
         case 'welcome':
           myId = m.id; peers = m.peers || []; roomSettings = m.settings || roomSettings; queue = m.queue || [];
           watchlist = m.watchlist || [];
+          if (Array.isArray(m.bingo)) bingoState = m.bingo;
+          if (m.nights) $('nightBadge').textContent = `Night #${m.nights}`;
+          if (m.intermissionUntil) applyIntermission(m.intermissionUntil);
           activeStream = m.stream || null;
           if (m.subtitle?.vtt) { currentSubRawVtt = m.subtitle.vtt; currentSubName = m.subtitle.name || 'Subtitles'; subOffsetSec = 0; }
-          renderPeers(); renderQueue(); renderWatchlist();
+          renderPeers(); renderQueue(); renderWatchlist(); renderBingo();
           if (Array.isArray(m.chatHistory) && m.chatHistory.length && !$('log').children.length) {
             for (const c of m.chatHistory) addLog(c.text, c.name, false, c.name === myName, c.at, c.timestamp);
           }
           if (Array.isArray(m.polls)) { for (const p of m.polls) renderPoll(p); }
+          if (Array.isArray(m.predictions)) { for (const p of m.predictions) renderPrediction(p); }
           if (activeStream && activeStream.hostId !== myId) { if (mode !== 'stream-viewer' || !viewerPC) { prepareViewerStage(activeStream); send({ t: 'stream-request' }); } }
           else if (m.video) openSharedUrl(m.video, m.videoMeta);
           if (m.state) sync?.receive(m.state);
           break;
+        case 'intermission': applyIntermission(m.until, m.byName); break;
+        case 'sfx': playSynthSfx(m.name); showHud(`🔊 ${m.byName}: ${m.name}`); break;
+        case 'prediction': renderPrediction(m.prediction); break;
+        case 'bingo':
+          if (Array.isArray(m.bingo)) {
+            const hadLine = hasBingoLine(bingoState);
+            bingoState = m.bingo; renderBingo();
+            if (!hadLine && hasBingoLine(bingoState)) { spawnConfetti(); playSynthSfx('cheer'); toast('🎉 BINGO!!'); }
+          }
+          break;
+        case 'nights': $('nightBadge').textContent = `Night #${m.nights}`; spawnConfetti(); break;
         case 'peers':
           peers = m.peers || []; if (m.settings) roomSettings = m.settings; if (m.stream) activeStream = m.stream; renderPeers(); break;
         case 'queue': queue = m.queue || []; renderQueue(); break;
@@ -1541,7 +1730,7 @@
             applyCurrentSubtitles(); toast(`Received subtitles: ${currentSubName}`);
           }
           break;
-        case 'countdown': runCountdown(m.startAt); break;
+        case 'countdown': runCountdown(m.startAt); spawnConfetti(); break;
         case 'chat': addLog(m.text, m.name, !!m.system || m.name === '•', m.from && m.from === myId, m.at, m.timestamp); break;
         case 'video': activeStream = null; if (m.by && m.from !== myId) addLog(`${m.by} loaded a link`, null, true); openSharedUrl(m.url, m.meta); break;
         case 'video-clear': sharedUrl = null; break;
@@ -1620,6 +1809,9 @@
   function leaveRoom() {
     intentionallyLeft = true;
     clearTimeout(reconnectTimer); clearInterval(pingTimer); clearInterval(countdownTimer);
+    clearInterval(intermissionTimer); clearInterval(ambilightTimer); ambilightTimer = null;
+    $('screenWrap').style.boxShadow = ''; $('room').classList.remove('lights-off');
+    $('funDrawer').hidden = true; $('intermissionOverlay').hidden = true; predEls.clear();
     stopStreaming(true); leaveVoice(); closeViewerPC(); closeXfer(); clearStage(); revokeSubUrl();
     clearTimeout(wakeTimer); $('wakeBanner').hidden = true;
     sync?.stop(); sync = null;
@@ -1649,6 +1841,19 @@
   $('copyInviteExt').onclick = () => { navigator.clipboard?.writeText(`${location.origin}/?room=${encodeURIComponent(roomCode)}`).then(() => toast('Invite link copied!')); };
 
   $('readyBtn').onclick = () => { myReady = !myReady; $('readyBtn').classList.toggle('active', myReady); $('readyBtn').textContent = myReady ? 'Ready ✓' : 'Ready?'; send({ t: 'ready', ready: myReady }); };
+  $('funBtn').onclick = () => { $('funDrawer').hidden = !$('funDrawer').hidden; renderBingo(); };
+  $('closeFunDrawer').onclick = () => { $('funDrawer').hidden = true; };
+  $('lightsBtn').onclick = () => { const on = $('room').classList.toggle('lights-off'); $('lightsBtn').classList.toggle('active', on); };
+  $('ambilightBtn').onclick = toggleAmbilight;
+  $('snapBtn').onclick = takeSnapshot;
+  $('nightBumpBtn').onclick = () => send({ t: 'night-bump' });
+  document.querySelectorAll('[data-break]').forEach(b => { b.onclick = () => { send({ t: 'intermission', minutes: Number(b.dataset.break) }); $('funDrawer').hidden = true; }; });
+  $('endBreakBtn').onclick = () => send({ t: 'intermission', minutes: 0 });
+  $('intermissionResumeBtn').onclick = () => send({ t: 'intermission', minutes: 0 });
+  document.querySelectorAll('[data-sfx]').forEach(b => { b.onclick = () => send({ t: 'sfx', name: b.dataset.sfx }); });
+  $('predSendBtn').onclick = () => { const t = $('predInput').value.trim(); if (!t) return; send({ t: 'prediction', text: t }); $('predInput').value = ''; };
+  $('bingoResetBtn').onclick = () => send({ t: 'bingo-reset' });
+  $('voiceFx').onchange = () => { applyVoiceFx($('voiceFx').value); toast(`Voice FX: ${$('voiceFx').selectedOptions[0].textContent}`); };
   $('hostBtn').onclick = () => { $('hostDrawer').hidden = !$('hostDrawer').hidden; };
   $('closeHostDrawer').onclick = () => { $('hostDrawer').hidden = true; };
   $('saveHostSettings').onclick = () => {
