@@ -4,6 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#0b0d12">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <title>Watch Party</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
@@ -20,14 +24,24 @@
 
       <div class="field">
         <label for="code">Room code</label>
-        <input id="code" placeholder="Leave blank for a new room" autocapitalize="off" maxlength="48">
+        <input id="code" placeholder="Enter friend's code" autocapitalize="off" maxlength="48">
       </div>
 
-      <button id="join" class="primary">Enter Room</button>
+      <div class="field">
+        <label for="roomPwd">Password (optional)</label>
+        <input id="roomPwd" type="text" placeholder="Only if room is locked" maxlength="64">
+      </div>
+
+      <div class="lobby-actions">
+        <button id="createBtn" class="primary">Create Room</button>
+        <button id="join">Join Room</button>
+      </div>
+
       <button id="rejoinBtn" class="recent-chip" hidden>
         <span id="rejoinLabel">Rejoin last room</span>
         <span>→</span>
       </button>
+      <p id="lobbyError" class="hint warn" hidden></p>
     </div>
   </main>
 
@@ -35,12 +49,13 @@
     <header class="topbar">
       <div class="topbar-left">
         <div class="brand" style="font-size:16px"><span class="brand-mark sm">▶</span>Watch Party</div>
-        <button id="roomBadge" class="room-badge" title="Copy room invite link">Room <code id="roomCode">—</code></button>
+        <button id="roomBadge" class="room-badge" title="Copy invite link">Room <code id="roomCode">—</code></button>
         <span id="connPill" class="status-pill warn"><span class="dot"></span><span id="connText">Connecting…</span></span>
         <span id="syncPill" class="status-pill" hidden><span class="dot"></span><span id="syncText">—</span></span>
       </div>
       <div class="topbar-right">
         <button id="readyBtn" class="small ghost">Ready?</button>
+        <button id="hostBtn" class="small ghost" hidden>Host</button>
         <button id="theaterBtn" class="small ghost">Theater</button>
         <button id="invite" class="small primary">Invite</button>
         <button id="leave" class="small ghost">Leave</button>
@@ -49,10 +64,32 @@
 
     <div class="workspace">
       <section class="stage-col">
+        <!-- Host Settings Drawer -->
+        <div id="hostDrawer" class="panel" hidden>
+          <div class="panel-head">
+            <strong style="font-size:13px">Host Room Controls</strong>
+            <button id="closeHostDrawer" class="small ghost">Close</button>
+          </div>
+          <label class="toggle"><input type="checkbox" id="lockControls"> Only host can pause/skip/change video</label>
+          <label class="toggle"><input type="checkbox" id="autoPauseBuffer"> Auto-pause when a friend buffers</label>
+          <div class="row">
+            <input id="setRoomPwd" type="text" placeholder="Room password (blank = open)" maxlength="64">
+            <button id="saveHostSettings" class="small primary">Save</button>
+            <button id="startCountdownBtn" class="small">3-2-1 Play</button>
+          </div>
+        </div>
+
         <div class="screen-wrap" id="screenWrap">
           <div id="stageBadge" class="stage-badge" hidden></div>
           <div id="stageHud" class="stage-hud" hidden></div>
+          <div id="fsChatToast" class="fs-chat-toast" hidden></div>
+          <div id="skipFlashLeft" class="skip-flash left" hidden>↺ -10s</div>
+          <div id="skipFlashRight" class="skip-flash right" hidden>+10s ↻</div>
           <div id="floatLayer" class="float-layer" aria-hidden="true"></div>
+          <button id="catchupBtn" class="catchup-btn" hidden>Catch up to friend</button>
+          <div id="countdownOverlay" class="countdown-overlay" hidden>
+            <span id="countdownNum" class="countdown-num">3</span>
+          </div>
           <div id="screen">
             <div class="empty-stage">
               <div class="empty-icon">🍿</div>
@@ -88,23 +125,25 @@
             </div>
             <div class="ctrl-group">
               <button id="rMute" class="small ghost">Mute</button>
-              <input id="rVol" type="range" min="0" max="1" step="0.05" value="1" title="Your volume">
-              <button id="rFull" class="small ghost">Fullscreen</button>
+              <input id="rVol" type="range" min="0" max="1" step="0.05" value="1">
+              <button id="rFull" class="small ghost">Full</button>
               <button id="rReconnect" class="small ghost">Retry</button>
             </div>
           </div>
         </div>
 
-        <!-- Built-in Voice Chat + Movie Volume Boost -->
+        <!-- Built-in Voice Chat + Movie Loudness Boost + Ducking -->
         <div class="audio-bar">
           <div class="audio-group">
             <button id="voiceJoinBtn" class="small primary">🎙 Join Voice</button>
-            <button id="voiceMuteBtn" class="small ghost" hidden>Mute Mic</button>
-            <span id="voiceStatus" class="hint">Voice inside app</span>
+            <button id="voiceMuteBtn" class="small ghost" hidden>Mute</button>
+            <button id="pttBtn" class="small ghost" hidden title="Hold to talk (or hold V)">Hold Talk</button>
+            <label class="toggle" id="pttToggleWrap" hidden><input type="checkbox" id="pttMode"> PTT</label>
+            <label class="toggle" id="duckToggleWrap" hidden><input type="checkbox" id="duckMode" checked> Duck movie</label>
           </div>
           <div class="audio-group">
             <label class="slider-label" title="Boost movie volume up to 250%">
-              Movie Boost
+              Boost
               <input id="movieBoost" type="range" min="1" max="2.5" step="0.1" value="1">
               <strong id="movieBoostVal">100%</strong>
             </label>
@@ -115,9 +154,9 @@
           </div>
         </div>
 
-        <!-- NEAT 2×2 CHOOSER (shown when nothing is playing or user taps "Change video") -->
+        <!-- Neat 2×2 Chooser -->
         <div id="chooser" class="chooser">
-          <label class="choice-card featured" title="Zero buffering, 100% original quality">
+          <label class="choice-card featured" id="cardLocal">
             <span class="choice-icon">🎬</span>
             <span class="choice-text">
               <strong>Both Have the File</strong>
@@ -126,7 +165,7 @@
             <input type="file" id="fileLocal" accept="video/*" hidden>
           </label>
 
-          <label class="choice-card" title="Only you have the movie downloaded">
+          <label class="choice-card" id="cardStream">
             <span class="choice-icon">📡</span>
             <span class="choice-text">
               <strong>Stream to Friend</strong>
@@ -138,8 +177,8 @@
           <button id="btnLinkMode" class="choice-card" type="button">
             <span class="choice-icon">▶</span>
             <span class="choice-text">
-              <strong>YouTube / Link</strong>
-              <span>Paste URL · Auto ad-pause</span>
+              <strong>YouTube / Queue</strong>
+              <span>Paste URL · Playlist · Ad-pause</span>
             </span>
           </button>
 
@@ -152,17 +191,25 @@
           </button>
         </div>
 
-        <!-- Drawer: Link / YouTube -->
+        <!-- Drawer: YouTube / Link / Queue -->
         <div id="linkDrawer" class="panel" hidden>
           <div class="row">
             <input id="url" type="url" placeholder="Paste YouTube, .mp4, .webm, or .m3u8 link">
-            <button id="load" class="primary">Play</button>
+            <button id="load" class="primary small">Play</button>
+            <button id="queueAddBtn" class="small">+ Queue</button>
             <button id="closeLinkDrawer" class="small ghost">Back</button>
           </div>
           <label class="toggle">
             <input type="checkbox" id="autoPauseAd" checked>
             Auto-pause when a friend gets a YouTube ad
           </label>
+          <div id="queueWrap" hidden>
+            <div class="panel-head" style="margin-bottom:4px">
+              <span class="hint"><strong>Up Next Queue</strong></span>
+              <button id="queueNextBtn" class="small ghost">Play next</button>
+            </div>
+            <div id="queueList" class="queue-list"></div>
+          </div>
           <p id="linkWarn" class="hint warn" hidden></p>
         </div>
 
@@ -183,7 +230,7 @@
           </div>
         </div>
 
-        <!-- Compact Active Media Bar (shown while playing/streaming) -->
+        <!-- Compact Active Media Bar -->
         <div id="activeBar" class="panel" hidden>
           <div class="panel-head">
             <span id="fileInfo" class="hint" style="color:var(--text);font-weight:600">Playing</span>
@@ -192,15 +239,21 @@
                 + Subtitles
                 <input type="file" id="subFile" accept=".srt,.vtt,text/vtt" hidden>
               </label>
+              <button id="subMinus" class="small ghost" hidden title="Shift subtitles 0.5s earlier">-0.5s</button>
+              <button id="subPlus" class="small ghost" hidden title="Shift subtitles 0.5s later">+0.5s</button>
               <select id="streamQuality" hidden title="Stream quality">
                 <option value="smooth">Smooth (1.2 Mbps)</option>
                 <option value="balanced" selected>Balanced (2.5 Mbps)</option>
                 <option value="high">High (4.5 Mbps)</option>
                 <option value="ultra">Ultra (8 Mbps)</option>
               </select>
-              <button id="stopStreamFile" class="danger small" hidden>Stop stream</button>
-              <button id="changeVideoBtn" class="small ghost">Change video</button>
+              <button id="stopStreamFile" class="danger small" hidden>Stop</button>
+              <button id="changeVideoBtn" class="small ghost">Change</button>
             </div>
+          </div>
+          <div id="resumeBanner" class="panel-head" hidden>
+            <span id="resumeText" class="hint"></span>
+            <button id="resumeBtn" class="small primary">Resume</button>
           </div>
           <p id="streamStats" class="hint" hidden></p>
           <p id="matchBanner" class="hint ok" hidden></p>
@@ -225,6 +278,7 @@
           <div id="log"></div>
           <div id="reacts" class="reacts"></div>
           <div class="chat-input">
+            <button id="dropTsBtn" class="small ghost" title="Tag current movie timestamp">⏱</button>
             <input id="msg" placeholder="Message…" maxlength="400" enterkeyhint="send">
             <button id="say" class="primary">Send</button>
           </div>

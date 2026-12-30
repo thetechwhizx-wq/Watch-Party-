@@ -182,7 +182,7 @@ async function testServer() {
     assert.strictEqual(iceRes.status, 200);
     assert.ok(Array.isArray(JSON.parse(iceRes.body).iceServers), '/api/ice should return iceServers array');
 
-    for (const p of ['/', '/styles.css', '/app.js', '/sync.js']) {
+    for (const p of ['/', '/styles.css', '/app.js', '/sync.js', '/manifest.json', '/icon.svg']) {
       const r = await httpGet(port, p);
       assert.strictEqual(r.status, 200, `Expected 200 for ${p}`);
     }
@@ -223,10 +223,38 @@ async function testServer() {
     assert.strictEqual(st1.seq, 1);
     assert.strictEqual(st1.byName, 'Host');
 
-    // Ready check + local file duration match metadata
+    // Ready check + auto 3-2-1 countdown when both are ready
     friendRejoin.sendJson({ t: 'ready', ready: true });
     const readyUpdate = await host.next(m => m.t === 'peers' && m.peers.some(p => p.id === fWelcome.id && p.ready));
     assert.ok(readyUpdate, 'Host should see friend marked ready');
+    host.sendJson({ t: 'ready', ready: true });
+    const cd = await friendRejoin.next(m => m.t === 'countdown');
+    assert.strictEqual(cd.seconds, 3, 'All-ready should trigger 3-2-1 countdown');
+
+    // Synced queue/playlist
+    host.sendJson({ t: 'queue-add', url: 'https://youtu.be/dQw4w9WgXcQ', title: 'Track 1' });
+    const qMsg = await friendRejoin.next(m => m.t === 'queue');
+    assert.strictEqual(qMsg.queue.length, 1);
+
+    // Shared subtitles (>16KB payload to verify raised 256KB maxPayload)
+    const bigVtt = 'WEBVTT\n\n00:00:01.000 --> 00:00:04.000\n' + 'Hello '.repeat(3500);
+    host.sendJson({ t: 'subtitle-share', name: 'movie.srt', vtt: bigVtt });
+    const subMsg = await friendRejoin.next(m => m.t === 'subtitle');
+    assert.strictEqual(subMsg.name, 'movie.srt');
+    assert.strictEqual(subMsg.vtt.length, bigVtt.length);
+
+    // Timestamped chat moment
+    friendRejoin.sendJson({ t: 'chat', text: 'best scene', timestamp: 255 });
+    const tsChat = await host.next(m => m.t === 'chat' && m.timestamp === 255);
+    assert.strictEqual(tsChat.text, 'best scene');
+
+    // Host room settings: password blocks unauthorized joiner
+    host.sendJson({ t: 'room-settings', lockControls: false, password: 'secret' });
+    const badJoin = await connectWs(port);
+    badJoin.sendJson({ t: 'join', room: 'smoke-room', name: 'Intruder', password: 'wrong' });
+    const jErr = await badJoin.next(m => m.t === 'join-error');
+    assert.ok(jErr.message.includes('password'), 'Wrong password must return join-error');
+    badJoin.close();
 
     host.sendJson({ t: 'file-info', duration: 7205 });
     const fileUpdate = await friendRejoin.next(m => m.t === 'peers' && m.peers.some(p => p.id === hostWelcome.id && p.fileDuration === 7205));

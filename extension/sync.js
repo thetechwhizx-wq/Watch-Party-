@@ -348,6 +348,10 @@ function makeSync(send, onBlocked, options = {}) {
       return state ? { ...state, expectedTime: expected() } : null;
     },
 
+    getExpectedTime() {
+      return state ? expected() : 0;
+    },
+
     getStatus() {
       return {
         offsetMs: Math.round(offset),

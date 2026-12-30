@@ -749,8 +749,10 @@ class MainActivity : Activity() {
         } else {
             server.removeSuffix("/")
         }
-        val webUrl = TextUtils.htmlEncode(baseWeb)
-        val linkUrl = TextUtils.htmlEncode(if (room.isNotEmpty()) "$baseWeb&mode=link" else "$baseWeb/?mode=link")
+        val sep = if (baseWeb.contains("?")) "&" else "?"
+        val localUrl = TextUtils.htmlEncode("$baseWeb${sep}mode=local")
+        val streamUrl = TextUtils.htmlEncode("$baseWeb${sep}mode=stream")
+        val linkUrl = TextUtils.htmlEncode("$baseWeb${sep}mode=link")
         val siteTarget = if (favoriteUrl.startsWith("http")) favoriteUrl else "https://www.google.com/search?q=cinejoy"
         val siteSub = if (favoriteUrl.startsWith("http")) {
             runCatching { Uri.parse(favoriteUrl).host ?: "Saved site" }.getOrDefault("Saved site")
@@ -783,11 +785,11 @@ class MainActivity : Activity() {
                 <span class="pill">$roomLabel</span>
               </div>
               <div class="grid">
-                <a class="card featured" href="$webUrl">
+                <a class="card featured" href="$localUrl">
                   <div class="ico">🎬</div>
                   <div class="txt"><strong>Both Have the File</strong><span>Best 4K quality · Zero buffer + voice</span></div>
                 </a>
-                <a class="card" href="$webUrl">
+                <a class="card" href="$streamUrl">
                   <div class="ico">📡</div>
                   <div class="txt"><strong>Stream to Friend</strong><span>Only you need the file downloaded</span></div>
                 </a>
@@ -1076,6 +1078,22 @@ class MainActivity : Activity() {
                 val active = m.optBoolean("active", false)
                 if (st == "ad" && active) toast("$by has an ad")
                 else if (st == "buffering" && active) toast("$by is buffering…")
+            }
+
+            "countdown" -> toast("Starting in 3… 2… 1…")
+
+            "kicked" -> {
+                toast("Removed from room by ${m.optString("byName", "host")}")
+                room = ""
+                connected = false
+                cancelRetry()
+                socket?.cancel()
+                socket = null
+                updateStatusBar()
+            }
+
+            "join-error" -> {
+                toast(m.optString("message", "Could not join room"))
             }
 
             "pong" -> forwardToActive(text)

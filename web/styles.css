@@ -534,6 +534,131 @@ input:focus, select:focus { border-color: var(--accent); }
 .peer-chip.me { border-color: rgba(245, 196, 81, 0.45); }
 .peer-chip.ready { border-color: rgba(45, 212, 160, 0.5); }
 .peer-chip.host { border-color: rgba(244, 63, 94, 0.55); }
+.peer-chip.speaking { border-color: var(--good); box-shadow: 0 0 0 2px rgba(45, 212, 160, 0.35); }
+.kick-btn {
+  min-height: 20px;
+  padding: 0 5px;
+  font-size: 11px;
+  background: transparent;
+  color: var(--muted);
+  border-radius: 999px;
+}
+.kick-btn:hover { background: rgba(244, 63, 94, 0.2); color: #fecdd3; }
+
+/* 3-2-1 Countdown overlay */
+.countdown-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  display: grid;
+  place-items: center;
+  background: rgba(11, 13, 18, 0.65);
+  pointer-events: none;
+}
+.countdown-num {
+  font-size: 88px;
+  font-weight: 900;
+  color: var(--accent);
+  line-height: 1;
+}
+
+/* Fullscreen floating chat toast */
+.fs-chat-toast {
+  position: absolute;
+  left: 14px;
+  bottom: 58px;
+  z-index: 7;
+  background: rgba(11, 13, 18, 0.88);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 6px 12px;
+  font-size: 13px;
+  max-width: 72%;
+  pointer-events: none;
+}
+
+/* Double-tap skip feedback */
+.skip-flash {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 7;
+  background: rgba(11, 13, 18, 0.82);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  padding: 8px 14px;
+  font-size: 13px;
+  font-weight: 700;
+  pointer-events: none;
+}
+.skip-flash.left { left: 16px; }
+.skip-flash.right { right: 16px; }
+
+/* Catch-up pill */
+.catchup-btn {
+  position: absolute;
+  bottom: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 7;
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-radius: 999px;
+  min-height: 32px;
+  padding: 0 14px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+/* Queue list */
+.queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 140px;
+  overflow-y: auto;
+}
+.queue-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+.queue-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Clickable timestamp chip in chat */
+.ts-chip {
+  display: inline-block;
+  min-height: 0;
+  padding: 1px 6px;
+  margin-right: 5px;
+  font-size: 11px;
+  border-radius: 6px;
+  background: rgba(245, 196, 81, 0.16);
+  color: var(--accent);
+  border: 1px solid rgba(245, 196, 81, 0.35);
+}
+
+/* Lobby buttons row */
+.lobby-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+
+/* Push-to-talk hold button */
+button.ptt-holding {
+  background: var(--good);
+  color: var(--accent-ink);
+}
+
+@media (orientation: landscape) and (max-height: 540px) {
+  .workspace { grid-template-columns: minmax(0, 1fr) 260px; padding: 6px; gap: 8px; }
+  .screen-wrap { max-height: calc(100dvh - 58px); aspect-ratio: auto; height: calc(100dvh - 58px); }
+  .topbar { padding: 5px 10px; }
+  .chat-card { max-height: calc(100dvh - 110px); min-height: 140px; }
+}
 .avatar {
   width: 22px;
   height: 22px;
