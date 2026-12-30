@@ -132,7 +132,15 @@ async function testSyncEngine() {
   video.emit('pause');
   assert.strictEqual(sent.filter(m => m.t === 'ctl').length, sentBefore, 'Spurious pause after programmatic play must not echo');
 
-  // 5) Clock offset updates via pong.
+  // 5) setSuspended(true) during ads blocks both incoming applies and local emits.
+  const countBeforeAd = sent.filter(m => m.t === 'ctl').length;
+  sync.setSuspended(true);
+  video.currentTime = 5;
+  video.emit('seeked');
+  assert.strictEqual(sent.filter(m => m.t === 'ctl').length, countBeforeAd, 'Suspended sync must not emit ad seeks');
+  sync.setSuspended(false);
+
+  // 6) Clock offset updates via pong.
   sync.receive({ t: 'pong', c: now - 40, s: now + 500 });
   assert.ok(Math.abs(sync.getStatus().offsetMs - 500) < 100, 'Expected clock offset near +500ms');
 
@@ -218,6 +226,22 @@ async function testServer() {
     host.sendJson({ t: 'file-info', duration: 7205 });
     const fileUpdate = await friendRejoin.next(m => m.t === 'peers' && m.peers.some(p => p.id === hostWelcome.id && p.fileDuration === 7205));
     assert.ok(fileUpdate, 'Friend should see host local file duration');
+
+    // Ad / buffering notification relay
+    host.sendJson({ t: 'peer-status', status: 'ad', active: true });
+    const adMsg = await friendRejoin.next(m => m.t === 'peer-status');
+    assert.strictEqual(adMsg.status, 'ad');
+    assert.strictEqual(adMsg.active, true);
+    assert.strictEqual(adMsg.byName, 'Host');
+
+    // Built-in Voice Chat presence & targeted signaling relay
+    friendRejoin.sendJson({ t: 'voice-state', inVoice: true, muted: false });
+    const voiceJoin = await host.next(m => m.t === 'voice-joined');
+    assert.strictEqual(voiceJoin.from, fWelcome.id);
+
+    host.sendJson({ t: 'voice-signal', to: fWelcome.id, data: { type: 'ice', candidate: { candidate: 'fake' } } });
+    const gotVoiceSig = await friendRejoin.next(m => m.t === 'voice-signal');
+    assert.strictEqual(gotVoiceSig.from, hostWelcome.id);
 
     // P2P local file stream lifecycle
     host.sendJson({ t: 'stream-start', mode: 'file', title: 'movie.mp4', duration: 7200 });

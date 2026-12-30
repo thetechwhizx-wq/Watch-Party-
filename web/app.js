@@ -136,6 +136,85 @@
   let viewerTelemetry = { playing: false, time: 0, duration: 0, rate: 1, at: 0 };
   let isSeekingSlider = false;
 
+  // Built-in WebRTC Voice Chat state
+  let inVoice = false;
+  let voiceMuted = false;
+  let voiceStream = null;
+  const voicePCs = new Map(); // peerId -> { pc, pendingIce: [], audioEl }
+
+  // Movie audio loudness boost (Web Audio GainNode, up to 250%)
+  let audioCtx = null;
+  const boostedElements = new WeakMap(); // videoEl -> GainNode
+  let movieGainLevel = 1;
+
+  // Ad/buffer tracking
+  let pausedByAd = false;
+  let bufferNoticeTimer = null;
+  let localIsBuffering = false;
+
+  const QUALITY_PRESETS = {
+    smooth: { maxBitrate: 1200000, minBitrate: 500000, startBitrate: 900000, degradation: 'maintain-framerate', label: 'Smooth (1.2 Mbps)' },
+    balanced: { maxBitrate: 2500000, minBitrate: 800000, startBitrate: 1600000, degradation: 'balanced', label: 'Balanced (2.5 Mbps)' },
+    high: { maxBitrate: 4500000, minBitrate: 1500000, startBitrate: 3000000, degradation: 'maintain-resolution', label: 'High HD (4.5 Mbps)' },
+    ultra: { maxBitrate: 8000000, minBitrate: 2500000, startBitrate: 5000000, degradation: 'maintain-resolution', label: 'Ultra Max (8 Mbps)' }
+  };
+
+  function getQualityPreset() {
+    const key = $('streamQuality')?.value || 'balanced';
+    return QUALITY_PRESETS[key] || QUALITY_PRESETS.balanced;
+  }
+
+  // Boost SDP start/max bitrate and enable stereo 128kbps Opus for crisp movie sound.
+  function tuneSdpForMedia(sdp, preset) {
+    if (!sdp) return sdp;
+    const maxKbps = Math.round(preset.maxBitrate / 1000);
+    const startKbps = Math.round(preset.startBitrate / 1000);
+    const minKbps = Math.round(preset.minBitrate / 1000);
+
+    let out = sdp;
+    // Inject b=AS bitrate cap right after video m-line connection info if absent.
+    out = out.replace(/(m=video [^\r\n]+\r\n(?:c=[^\r\n]+\r\n)?)(?!b=AS:)/, `$1b=AS:${maxKbps}\r\n`);
+    // Hint Chromium/Android WebRTC encoder to start crisp immediately instead of 300kbps soup.
+    out = out.replace(
+      /(a=fmtp:\d+ [^\r\n]*)/g,
+      match => {
+        if (/level-asymmetry-allowed|packetization-mode|profile-level-id|vp8|vp9|av1/i.test(match)) {
+          if (/x-google-max-bitrate/i.test(match)) return match;
+          return `${match};x-google-min-bitrate=${minKbps};x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`;
+        }
+        // Opus stereo movie audio tuning
+        if (/minptime=10/i.test(match) && !/stereo=/i.test(match)) {
+          return `${match};stereo=1;sprop-stereo=1;maxaveragebitrate=128000;cbr=1`;
+        }
+        return match;
+      }
+    );
+    return out;
+  }
+
+  function applyMovieBoost(videoEl) {
+    if (!(videoEl instanceof HTMLVideoElement)) return;
+    if (movieGainLevel <= 1.01 && !boostedElements.has(videoEl)) return;
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      if (!audioCtx) audioCtx = new Ctx();
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+
+      let gainNode = boostedElements.get(videoEl);
+      if (!gainNode) {
+        const src = audioCtx.createMediaElementSource(videoEl);
+        gainNode = audioCtx.createGain();
+        src.connect(gainNode);
+        gainNode.connect(audioCtx.destination);
+        boostedElements.set(videoEl, gainNode);
+      }
+      gainNode.gain.value = movieGainLevel;
+    } catch {
+      // Cross-origin media without CORS cannot be routed through Web Audio; fail silently.
+    }
+  }
+
   const fmtTime = sec => {
     if (!Number.isFinite(sec) || sec < 0) sec = 0;
     const s = Math.floor(sec);
@@ -282,6 +361,11 @@
         tag.className = 'peer-tag';
         tag.style.color = '#fb7185';
         tag.textContent = 'LIVE';
+        chip.append(tag);
+      } else if (p.inVoice) {
+        const tag = document.createElement('span');
+        tag.className = 'peer-tag ok';
+        tag.textContent = p.muted ? '🔇' : '🎙';
         chip.append(tag);
       } else if (p.ready) {
         const tag = document.createElement('span');
@@ -464,7 +548,26 @@
     player = v;
     $('screen').append(v);
 
+    // Restore tighter sync thresholds for direct / local video files.
+    sync.configure({ hardDrift: 0.65, pausedDrift: 0.15, softDrift: 0.15, rateStep: 0.05, allowRateAdjust: true });
+    sync.setSuspended(false);
+
     v.onloadedmetadata = () => onInfo?.(v);
+    v.addEventListener('waiting', () => {
+      clearTimeout(bufferNoticeTimer);
+      bufferNoticeTimer = setTimeout(() => {
+        localIsBuffering = true;
+        send({ t: 'peer-status', status: 'buffering', active: true });
+      }, 1800);
+    });
+    v.addEventListener('playing', () => {
+      clearTimeout(bufferNoticeTimer);
+      if (localIsBuffering) {
+        localIsBuffering = false;
+        send({ t: 'peer-status', status: 'buffering', active: false });
+      }
+      applyMovieBoost(v);
+    });
     v.onerror = () => {
       const errCode = v.error?.code;
       const msg = isLocal
@@ -526,14 +629,44 @@
     let yt = null;
     let playing = false;
     let hasPlayedOnce = false;
+    let realDuration = 0;
+    let adActive = false;
     let lastTime = 0;
     let lastAt = Date.now();
     let quietUntil = 0;
     let playAttemptAt = 0;
+    let ytBufTimer = null;
+
+    // Gentle tolerances tuned for YouTube so it stops constantly re-seeking & re-buffering.
+    sync.configure({ hardDrift: 1.8, pausedDrift: 0.4, softDrift: 0.45, rateStep: 0.03, allowRateAdjust: true });
+    sync.setSuspended(false);
 
     const safeCall = (fn, fallback) => {
       try { return fn(); } catch { return fallback; }
     };
+
+    function detectYouTubeAd() {
+      const currentVid = safeCall(() => yt?.getVideoData?.()?.video_id, '');
+      const dur = safeCall(() => yt?.getDuration?.(), 0) || 0;
+      if (currentVid && currentVid !== videoId) return true;
+      if (realDuration > 90 && dur > 0 && dur < realDuration * 0.65 && dur <= 120) return true;
+      if (!currentVid || currentVid === videoId) {
+        if (dur > realDuration) realDuration = dur;
+      }
+      return false;
+    }
+
+    function setAdState(nextAd) {
+      if (nextAd === adActive) return;
+      adActive = nextAd;
+      sync?.setSuspended(adActive);
+      send({ t: 'peer-status', status: 'ad', active: adActive });
+      if (adActive) {
+        showStageHud('Ad playing — sync paused until video resumes');
+      } else {
+        showStageHud('Ad finished — re-syncing!');
+      }
+    }
 
     const fakeVideo = new EventTarget();
     const emit = n => fakeVideo.dispatchEvent(new Event(n));
@@ -597,15 +730,39 @@
           clearInterval(ytPollTimer);
           ytPollTimer = setInterval(() => {
             if (player !== fakeVideo) return;
+            const isAd = detectYouTubeAd();
+            setAdState(isAd);
+            if (isAd) return;
             const t = fakeVideo.currentTime;
             const n = Date.now();
             const jump = t - lastTime - (playing ? ((n - lastAt) / 1000) * fakeVideo.playbackRate : 0);
-            if (!document.hidden && n > quietUntil && hasPlayedOnce && Math.abs(jump) > 1.8) emit('seeked');
+            if (!document.hidden && n > quietUntil && hasPlayedOnce && Math.abs(jump) > 2.2) emit('seeked');
             lastTime = t;
             lastAt = n;
-          }, 500);
+          }, 600);
         },
         onStateChange: e => {
+          const isAd = detectYouTubeAd();
+          setAdState(isAd);
+
+          if (e.data === 3) {
+            clearTimeout(ytBufTimer);
+            ytBufTimer = setTimeout(() => {
+              if (!adActive) {
+                localIsBuffering = true;
+                send({ t: 'peer-status', status: 'buffering', active: true });
+              }
+            }, 1800);
+          } else {
+            clearTimeout(ytBufTimer);
+            if (localIsBuffering) {
+              localIsBuffering = false;
+              send({ t: 'peer-status', status: 'buffering', active: false });
+            }
+          }
+
+          if (isAd) return; // Never let ad play/pause/time corrupt room sync!
+
           if (e.data === 1) {
             playing = true;
             hasPlayedOnce = true;
@@ -679,18 +836,24 @@
   }
 
   function applyVideoQuality(pc) {
-    const targetBitrate = Number($('streamQuality')?.value) || 2500000;
+    const preset = getQualityPreset();
     try {
       for (const sender of pc.getSenders()) {
         if (sender.track?.kind !== 'video') continue;
+        if ('contentHint' in sender.track) sender.track.contentHint = 'motion';
         const params = sender.getParameters();
         if (!params.encodings || !params.encodings.length) {
           params.encodings = [{}];
         }
-        params.encodings[0].maxBitrate = targetBitrate;
+        params.encodings[0].maxBitrate = preset.maxBitrate;
         params.encodings[0].scaleResolutionDownBy = 1;
-        params.degradationPreference = 'maintain-resolution';
+        params.degradationPreference = preset.degradation;
         sender.setParameters(params).catch(() => {});
+      }
+      for (const sender of pc.getSenders()) {
+        if (sender.track?.kind === 'audio' && 'contentHint' in sender.track) {
+          sender.track.contentHint = 'music';
+        }
       }
     } catch {
       // Some browsers restrict setParameters fields.
@@ -747,8 +910,10 @@
     };
 
     try {
+      const preset = getQualityPreset();
       const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
+      const tuned = { type: offer.type, sdp: tuneSdpForMedia(offer.sdp, preset) };
+      await pc.setLocalDescription(tuned);
       applyVideoQuality(pc);
       send({ t: 'signal', to: viewerId, data: { type: 'offer', sdp: pc.localDescription } });
       sendStreamTelemetry();
@@ -1018,12 +1183,21 @@
     const inbound = new MediaStream();
 
     pc.ontrack = e => {
+      // Add a small jitter buffer target so minor mobile network dips play smoothly with zero stutter.
+      try {
+        if (e.receiver) {
+          if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 300;
+          if ('playoutDelayHint' in e.receiver) e.receiver.playoutDelayHint = 0.25;
+        }
+      } catch {}
+
       if (e.streams && e.streams[0]) {
         viewerVideoEl.srcObject = e.streams[0];
       } else {
         inbound.addTrack(e.track);
         viewerVideoEl.srcObject = inbound;
       }
+      applyMovieBoost(viewerVideoEl);
       // Try unmuted autoplay first; if mobile blocks it, auto-play muted so video starts immediately.
       viewerVideoEl.play().catch(err => {
         if (err?.name === 'NotAllowedError') {
@@ -1060,11 +1234,180 @@
         await pc.addIceCandidate(c).catch(() => {});
       }
       const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
+      const tunedAnswer = { type: answer.type, sdp: tuneSdpForMedia(answer.sdp, getQualityPreset()) };
+      await pc.setLocalDescription(tunedAnswer);
       send({ t: 'signal', to: fromId, data: { type: 'answer', sdp: pc.localDescription } });
     } catch (err) {
       console.error('Answer failed:', err);
       setSyncPill('P2P failed — click Retry', 'bad', true);
+    }
+  }
+
+  // ---------- Built-in WebRTC Voice Chat ----------
+
+  function closeVoicePeer(peerId) {
+    const entry = voicePCs.get(peerId);
+    if (!entry) return;
+    try { entry.pc.close(); } catch {}
+    if (entry.audioEl) entry.audioEl.remove();
+    voicePCs.delete(peerId);
+  }
+
+  function leaveVoice() {
+    if (!inVoice && !voiceStream) return;
+    inVoice = false;
+    voiceMuted = false;
+    for (const id of [...voicePCs.keys()]) closeVoicePeer(id);
+    if (voiceStream) {
+      for (const track of voiceStream.getTracks()) {
+        try { track.stop(); } catch {}
+      }
+      voiceStream = null;
+    }
+    send({ t: 'voice-state', inVoice: false, muted: false });
+    $('voiceJoinBtn').textContent = '🎙 Join Voice';
+    $('voiceJoinBtn').classList.add('primary');
+    $('voiceJoinBtn').classList.remove('danger');
+    $('voiceMuteBtn').hidden = true;
+    $('voiceVolWrap').hidden = true;
+    $('voiceStatus').textContent = 'Talk inside the room—no muffled external call';
+  }
+
+  async function toggleVoiceChat() {
+    if (inVoice) {
+      leaveVoice();
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      toast('Microphone requires HTTPS (or localhost).');
+      return;
+    }
+    try {
+      // Request clean speech capture while leaving movie media playback untouched.
+      voiceStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: false
+        }
+      });
+    } catch (err) {
+      toast(err?.name === 'NotAllowedError' ? 'Mic permission denied.' : `Mic error: ${err.message}`);
+      return;
+    }
+
+    inVoice = true;
+    voiceMuted = false;
+    $('voiceJoinBtn').textContent = 'Leave Voice';
+    $('voiceJoinBtn').classList.remove('primary');
+    $('voiceJoinBtn').classList.add('danger');
+    $('voiceMuteBtn').hidden = false;
+    $('voiceMuteBtn').textContent = 'Mute Mic';
+    $('voiceMuteBtn').classList.remove('active');
+    $('voiceVolWrap').hidden = false;
+    $('voiceStatus').textContent = 'Connected to room voice';
+
+    send({ t: 'voice-state', inVoice: true, muted: false });
+    // Connect to any peers already in voice (lower ID offers to avoid SDP glare).
+    for (const p of peers) {
+      if (p.id !== myId && p.inVoice) {
+        maybeCreateVoicePC(p.id, myId < p.id);
+      }
+    }
+  }
+
+  async function maybeCreateVoicePC(targetId, isOfferer) {
+    if (!inVoice || !voiceStream || targetId === myId) return;
+    if (voicePCs.has(targetId) && isOfferer) return;
+
+    closeVoicePeer(targetId);
+    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    const audioEl = document.createElement('audio');
+    audioEl.autoplay = true;
+    audioEl.playsInline = true;
+    audioEl.volume = Number($('voiceVol').value) || 0.85;
+    $('audioSink').append(audioEl);
+
+    const entry = { pc, pendingIce: [], audioEl };
+    voicePCs.set(targetId, entry);
+
+    for (const track of voiceStream.getTracks()) {
+      pc.addTrack(track, voiceStream);
+    }
+
+    pc.ontrack = e => {
+      audioEl.srcObject = e.streams[0] || new MediaStream([e.track]);
+      audioEl.play().catch(() => {});
+    };
+
+    pc.onicecandidate = e => {
+      if (e.candidate) {
+        send({ t: 'voice-signal', to: targetId, data: { type: 'ice', candidate: e.candidate } });
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (['failed', 'closed'].includes(pc.connectionState)) {
+        const cur = voicePCs.get(targetId);
+        if (cur?.pc === pc) closeVoicePeer(targetId);
+      }
+    };
+
+    if (isOfferer) {
+      try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        send({ t: 'voice-signal', to: targetId, data: { type: 'offer', sdp: pc.localDescription } });
+      } catch (err) {
+        console.error('Voice offer failed:', err);
+      }
+    }
+    return entry;
+  }
+
+  async function handleVoiceSignal(msg) {
+    const { from, data } = msg;
+    if (!from || !data || !inVoice || !voiceStream) return;
+
+    if (data.type === 'offer') {
+      const entry = await maybeCreateVoicePC(from, false);
+      if (!entry) return;
+      try {
+        await entry.pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+        while (entry.pendingIce.length) {
+          const c = entry.pendingIce.shift();
+          await entry.pc.addIceCandidate(c).catch(() => {});
+        }
+        const answer = await entry.pc.createAnswer();
+        await entry.pc.setLocalDescription(answer);
+        send({ t: 'voice-signal', to: from, data: { type: 'answer', sdp: entry.pc.localDescription } });
+      } catch (err) {
+        console.error('Voice answer failed:', err);
+      }
+      return;
+    }
+
+    const entry = voicePCs.get(from);
+    if (!entry) return;
+
+    if (data.type === 'answer') {
+      try {
+        await entry.pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+        while (entry.pendingIce.length) {
+          const c = entry.pendingIce.shift();
+          await entry.pc.addIceCandidate(c).catch(() => {});
+        }
+      } catch {}
+      return;
+    }
+
+    if (data.type === 'ice' && data.candidate) {
+      const cand = new RTCIceCandidate(data.candidate);
+      if (entry.pc.remoteDescription) {
+        entry.pc.addIceCandidate(cand).catch(() => {});
+      } else {
+        entry.pendingIce.push(cand);
+      }
     }
   }
 
@@ -1224,6 +1567,43 @@
           handleSignal(m);
           break;
 
+        case 'voice-joined':
+          if (inVoice && m.from && m.from !== myId) {
+            maybeCreateVoicePC(m.from, myId < m.from);
+          }
+          addLog(`${m.byName || 'Friend'} joined voice chat`, null, true);
+          break;
+
+        case 'voice-left':
+          if (m.from) closeVoicePeer(m.from);
+          break;
+
+        case 'voice-signal':
+          handleVoiceSignal(m);
+          break;
+
+        case 'peer-status':
+          if (m.status === 'ad') {
+            if (m.active) {
+              showStageHud(`📢 ${m.byName || 'Friend'} has an ad`);
+              if ($('autoPauseAd')?.checked && player && !player.paused && (mode === 'link' || mode === 'local-sync')) {
+                pausedByAd = true;
+                player.pause?.();
+                toast(`Paused while ${m.byName || 'friend'} finishes an ad`);
+              }
+            } else {
+              showStageHud(`${m.byName || 'Friend'} finished the ad`);
+              if (pausedByAd && player && player.paused && (mode === 'link' || mode === 'local-sync')) {
+                pausedByAd = false;
+                player.play?.().catch(() => {});
+              }
+            }
+          } else if (m.status === 'buffering') {
+            if (m.active) showStageHud(`⏳ ${m.byName || 'Friend'} is buffering…`);
+            else showStageHud(`${m.byName || 'Friend'} caught up`);
+          }
+          break;
+
         case 'pong':
           sync?.receive(m);
           break;
@@ -1300,6 +1680,7 @@
     clearTimeout(reconnectTimer);
     clearInterval(pingTimer);
     stopStreaming(true);
+    leaveVoice();
     closeViewerPC();
     clearStage();
     revokeSubUrl();
@@ -1392,10 +1773,33 @@
     }
   };
 
+  // Voice Chat & Movie Loudness Boost controls
+  $('voiceJoinBtn').onclick = toggleVoiceChat;
+  $('voiceMuteBtn').onclick = () => {
+    if (!voiceStream) return;
+    voiceMuted = !voiceMuted;
+    for (const track of voiceStream.getAudioTracks()) track.enabled = !voiceMuted;
+    $('voiceMuteBtn').textContent = voiceMuted ? 'Unmute Mic' : 'Mute Mic';
+    $('voiceMuteBtn').classList.toggle('active', voiceMuted);
+    send({ t: 'voice-state', inVoice: true, muted: voiceMuted });
+  };
+  $('voiceVol').oninput = () => {
+    const vol = Number($('voiceVol').value);
+    for (const entry of voicePCs.values()) {
+      if (entry.audioEl) entry.audioEl.volume = vol;
+    }
+  };
+  $('movieBoost').oninput = () => {
+    movieGainLevel = Number($('movieBoost').value) || 1;
+    $('movieBoostVal').textContent = `${Math.round(movieGainLevel * 100)}%`;
+    if (player instanceof HTMLVideoElement) applyMovieBoost(player);
+  };
+
   // Live bitrate update when host switches quality during an active stream
   $('streamQuality').onchange = () => {
+    const preset = getQualityPreset();
     for (const entry of hostPCs.values()) applyVideoQuality(entry.pc);
-    toast(`Stream quality set to ${$('streamQuality').selectedOptions[0].textContent}`);
+    toast(`Stream preset: ${preset.label}`);
   };
 
   // Tabs

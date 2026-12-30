@@ -74,6 +74,13 @@
       },
       () => {
         post({ t: 'blocked', frameId, host });
+      },
+      {
+        // Slightly gentler thresholds on streaming sites so they don't re-buffer constantly.
+        hardDrift: 1.2,
+        softDrift: 0.35,
+        rateStep: 0.03,
+        allowRateAdjust: true
       }
     );
     return sync;

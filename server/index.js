@@ -51,6 +51,8 @@ function roomPeersSummary(room) {
     name: p.name,
     kind: p.kind,
     ready: !!p.ready,
+    inVoice: !!p.inVoice,
+    muted: !!p.muted,
     fileDuration: Number.isFinite(p.fileDuration) && p.fileDuration > 0 ? p.fileDuration : 0,
     streaming: !!(room.stream && room.stream.hostId === p.id)
   }));
@@ -241,7 +243,7 @@ wss.on('connection', ws => {
         }
       }
 
-      peer = { id: peerId, clientId, ws, name, kind, replaced: false, ready: false, fileDuration: 0 };
+      peer = { id: peerId, clientId, ws, name, kind, replaced: false, ready: false, inVoice: false, muted: false, fileDuration: 0 };
       room.peers.set(peerId, peer);
 
       // Welcome packet for modern clients (legacy clients simply ignore unknown `t: 'welcome'`).
@@ -362,6 +364,52 @@ wss.on('connection', ws => {
         ? Math.round(message.duration)
         : 0;
       broadcastPeers(room);
+      return;
+    }
+
+    // Peer ad / buffering notification (lets friends pause politely & avoid glitchy seeks)
+    if (type === 'peer-status') {
+      if (++counts.general > 20) return;
+      const status = clean(message.status, 16);
+      if (!['ad', 'buffering', 'ok'].includes(status)) return;
+      broadcast(room, {
+        t: 'peer-status',
+        from: peerId,
+        byName: peer.name,
+        status,
+        active: !!message.active
+      }, ws);
+      return;
+    }
+
+    // Built-in Voice Chat presence state
+    if (type === 'voice-state') {
+      if (++counts.general > 20) return;
+      const joined = !!message.inVoice;
+      const wasInVoice = peer.inVoice;
+      peer.inVoice = joined;
+      peer.muted = !!message.muted;
+      broadcastPeers(room);
+      if (joined && !wasInVoice) {
+        broadcast(room, { t: 'voice-joined', from: peerId, byName: peer.name }, ws);
+      } else if (!joined && wasInVoice) {
+        broadcast(room, { t: 'voice-left', from: peerId, byName: peer.name }, ws);
+      }
+      return;
+    }
+
+    // Targeted WebRTC signaling relay dedicated to Voice Chat (never collides with video stream)
+    if (type === 'voice-signal') {
+      if (++counts.signal > 150) return;
+      const to = clean(message.to, 32);
+      const target = room.peers.get(to);
+      if (!target || target.id === peerId) return;
+      if (!message.data || typeof message.data !== 'object') return;
+      send(target.ws, {
+        t: 'voice-signal',
+        from: peerId,
+        data: message.data
+      });
       return;
     }
 

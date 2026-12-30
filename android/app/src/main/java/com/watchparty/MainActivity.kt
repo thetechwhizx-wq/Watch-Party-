@@ -1,14 +1,18 @@
 package com.watchparty
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Message
@@ -41,18 +45,25 @@ class MainActivity : Activity() {
         var lastSeen: Long
     )
 
-    // Colors matching the Watch Party web app
-    private val bgDark = Color.parseColor("#0c0a16")
-    private val surface = Color.parseColor("#151226")
-    private val surface2 = Color.parseColor("#1f1a36")
-    private val borderCol = Color.parseColor("#332c58")
-    private val textMain = Color.parseColor("#f3efff")
-    private val textMuted = Color.parseColor("#a69ec9")
-    private val accent = Color.parseColor("#ffc857")
-    private val accentInk = Color.parseColor("#17132b")
-    private val good = Color.parseColor("#3dd68c")
+    // Calm obsidian + warm cinema gold palette (matches web app, zero flicker on mobile GPUs)
+    private val bgDark = Color.parseColor("#0b0d12")
+    private val surface = Color.parseColor("#12151c")
+    private val surface2 = Color.parseColor("#181c26")
+    private val borderCol = Color.parseColor("#2a3142")
+    private val textMain = Color.parseColor("#f3f5f8")
+    private val textMuted = Color.parseColor("#98a1b5")
+    private val accent = Color.parseColor("#f5c451")
+    private val accentInk = Color.parseColor("#101319")
+    private val good = Color.parseColor("#2dd4a0")
     private val warn = Color.parseColor("#f59e0b")
-    private val bad = Color.parseColor("#f87171")
+    private val bad = Color.parseColor("#f43f5e")
+
+    private val REQ_FILE_CHOOSER = 1001
+    private val REQ_MIC_PERMISSION = 1002
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingMicRequest: PermissionRequest? = null
+    private lateinit var audioManager: AudioManager
+    private var speakerForced = false
 
     private lateinit var web: WebView
     private lateinit var address: EditText
@@ -95,6 +106,8 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = surface
         window.navigationBarColor = surface
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        volumeControlStream = AudioManager.STREAM_MUSIC
 
         val prefs = getPreferences(MODE_PRIVATE)
         server = prefs.getString("server", "https://watch-party-pw7h.onrender.com") ?: server
@@ -365,13 +378,57 @@ class MainActivity : Activity() {
                 return false
             }
 
+            override fun onShowFileChooser(
+                webView: WebView?,
+                callback: ValueCallback<Array<Uri>>?,
+                params: FileChooserParams?
+            ): Boolean {
+                // Critical for Local Movie & Subtitle file pickers inside the WebView!
+                filePathCallback?.onReceiveValue(null)
+                filePathCallback = callback
+
+                val accept = params?.acceptTypes?.filter { it.isNotBlank() } ?: emptyList()
+                val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = when {
+                        accept.size == 1 && accept[0].startsWith("video/") -> "video/*"
+                        accept.any { it.contains("video") } -> "video/*"
+                        else -> "*/*"
+                    }
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, false)
+                }
+                return try {
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(Intent.createChooser(intent, "Select file"), REQ_FILE_CHOOSER)
+                    true
+                } catch (_: Exception) {
+                    filePathCallback = null
+                    toast("Could not open file picker")
+                    false
+                }
+            }
+
             override fun onPermissionRequest(request: PermissionRequest?) {
                 val req = request ?: return
-                val allowed = req.resources.filter {
-                    it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
-                }.toTypedArray()
-                if (allowed.isNotEmpty()) {
-                    req.grant(allowed)
+                val originHost = req.origin?.host?.lowercase() ?: ""
+                val serverHost = runCatching { Uri.parse(server).host?.lowercase() ?: "" }.getOrDefault("")
+                val isOwnServer = originHost.isNotEmpty() && (originHost == serverHost || originHost == "localhost" || originHost == "127.0.0.1")
+
+                val wantsMic = req.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                val wantsDrm = req.resources.contains(PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID)
+
+                if (wantsMic && isOwnServer) {
+                    if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                        val grant = req.resources.filter {
+                            it == PermissionRequest.RESOURCE_AUDIO_CAPTURE || it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
+                        }.toTypedArray()
+                        req.grant(grant)
+                    } else {
+                        pendingMicRequest = req
+                        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC_PERMISSION)
+                    }
+                } else if (wantsDrm) {
+                    req.grant(arrayOf(PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID))
                 } else {
                     req.deny()
                 }
@@ -586,6 +643,17 @@ class MainActivity : Activity() {
             }
         }
 
+        items.add("Speakerphone boost: ${if (speakerForced) "ON (loud)" else "AUTO"}")
+        actions.add {
+            speakerForced = !speakerForced
+            runCatching {
+                audioManager.mode = AudioManager.MODE_NORMAL
+                @Suppress("DEPRECATION")
+                audioManager.isSpeakerphoneOn = speakerForced
+            }
+            toast(if (speakerForced) "Audio forced to loud speaker mode" else "Audio set to automatic")
+        }
+
         items.add("Ad-redirect shield: ${if (blockRedirects) "ON" else "OFF"}")
         actions.add {
             blockRedirects = !blockRedirects
@@ -651,13 +719,13 @@ class MainActivity : Activity() {
         val html = """
             <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
             <style>
-              body{margin:0;padding:24px 16px;font:15px/1.5 system-ui,sans-serif;background:#0c0a16;color:#f3efff}
-              .card{background:#151226;border:1px solid #332c58;border-radius:14px;padding:16px}
-              h2{margin:0 0 8px;font-size:19px;color:#f87171}
-              p{margin:8px 0;color:#a69ec9;font-size:14px}
-              code{color:#ffc857;word-break:break-all}
-              .btn{display:block;width:100%;box-sizing:border-box;text-align:center;text-decoration:none;background:#ffc857;color:#17132b;font-weight:700;padding:12px;border-radius:10px;margin-top:10px}
-              .btn.sec{background:#1f1a36;color:#f3efff;border:1px solid #332c58}
+              body{margin:0;padding:24px 16px;font:15px/1.5 system-ui,sans-serif;background:#0b0d12;color:#f3f5f8}
+              .card{background:#12151c;border:1px solid #2a3142;border-radius:12px;padding:16px}
+              h2{margin:0 0 8px;font-size:18px;color:#f43f5e}
+              p{margin:8px 0;color:#98a1b5;font-size:14px}
+              code{color:#f5c451;word-break:break-all}
+              .btn{display:block;width:100%;box-sizing:border-box;text-align:center;text-decoration:none;background:#f5c451;color:#101319;font-weight:700;padding:12px;border-radius:9px;margin-top:10px}
+              .btn.sec{background:#181c26;color:#f3f5f8;border:1px solid #2a3142}
             </style></head><body>
               <div class="card">
                 <h2>Could not reach $safeHost</h2>
@@ -693,15 +761,15 @@ class MainActivity : Activity() {
         val html = """
             <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
             <style>
-              body{margin:0;padding:20px 16px;font:15px/1.45 system-ui,sans-serif;background:#0c0a16;color:#f3efff}
-              h1{margin:0 0 6px;font-size:22px}.dot{display:inline-block;width:10px;height:10px;border-radius:99px;background:#ffc857;margin-right:8px}
-              .sub{color:#a69ec9;margin:0 0 18px;font-size:13px}
-              .card{background:#151226;border:1px solid #332c58;border-radius:14px;padding:14px;margin-bottom:12px}
-              .step{display:flex;gap:10px;margin:8px 0;font-size:14px}.num{flex:none;width:22px;height:22px;border-radius:99px;background:#ffc857;color:#17132b;font-weight:700;text-align:center;line-height:22px;font-size:12px}
-              .pill{display:inline-block;padding:3px 9px;border-radius:99px;background:#1f1a36;color:$roomStateColor;font-size:12px;font-weight:700;margin-left:6px}
-              .btn{display:block;width:100%;box-sizing:border-box;text-align:center;text-decoration:none;background:#ffc857;color:#17132b;font-weight:700;padding:12px;border-radius:10px;margin-top:8px}
-              .btn.sec{background:#1f1a36;color:#f3efff;border:1px solid #332c58}
-              .tip{font-size:12px;color:#a69ec9;margin:8px 0 0}
+              body{margin:0;padding:20px 16px;font:15px/1.45 system-ui,sans-serif;background:#0b0d12;color:#f3f5f8}
+              h1{margin:0 0 6px;font-size:21px}.dot{display:inline-block;width:10px;height:10px;border-radius:99px;background:#f5c451;margin-right:8px}
+              .sub{color:#98a1b5;margin:0 0 16px;font-size:13px}
+              .card{background:#12151c;border:1px solid #2a3142;border-radius:12px;padding:14px;margin-bottom:12px}
+              .step{display:flex;gap:10px;margin:8px 0;font-size:14px}.num{flex:none;width:22px;height:22px;border-radius:99px;background:#f5c451;color:#101319;font-weight:700;text-align:center;line-height:22px;font-size:12px}
+              .pill{display:inline-block;padding:3px 9px;border-radius:99px;background:#181c26;color:$roomStateColor;font-size:12px;font-weight:700;margin-left:6px}
+              .btn{display:block;width:100%;box-sizing:border-box;text-align:center;text-decoration:none;background:#f5c451;color:#101319;font-weight:700;padding:12px;border-radius:9px;margin-top:8px}
+              .btn.sec{background:#181c26;color:#f3f5f8;border:1px solid #2a3142}
+              .tip{font-size:12px;color:#98a1b5;margin:8px 0 0}
             </style></head><body>
               <h1><span class="dot"></span>Watch Party</h1>
               <p class="sub">Status: <span class="pill">$roomLabel</span></p>
@@ -990,6 +1058,14 @@ class MainActivity : Activity() {
                 forwardToActive(text)
             }
 
+            "peer-status" -> {
+                val by = m.optString("byName", "Friend")
+                val st = m.optString("status", "")
+                val active = m.optBoolean("active", false)
+                if (st == "ad" && active) toast("$by has an ad")
+                else if (st == "buffering" && active) toast("$by is buffering…")
+            }
+
             "pong" -> forwardToActive(text)
         }
     }
@@ -1089,6 +1165,45 @@ class MainActivity : Activity() {
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_FILE_CHOOSER) {
+            val callback = filePathCallback ?: return
+            filePathCallback = null
+            val uris = if (resultCode == RESULT_OK && data != null) {
+                val single = data.data
+                val clip = data.clipData
+                when {
+                    single != null -> arrayOf(single)
+                    clip != null && clip.itemCount > 0 -> Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
+                    else -> null
+                }
+            } else null
+            callback.onReceiveValue(uris)
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_MIC_PERMISSION) {
+            val req = pendingMicRequest
+            pendingMicRequest = null
+            if (req != null) {
+                if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                    val allowed = req.resources.filter {
+                        it == PermissionRequest.RESOURCE_AUDIO_CAPTURE || it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
+                    }.toTypedArray()
+                    req.grant(allowed)
+                    toast("Mic enabled for voice chat!")
+                } else {
+                    req.deny()
+                    toast("Microphone permission denied")
+                }
+            }
+        }
+    }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {

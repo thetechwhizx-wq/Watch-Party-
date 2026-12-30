@@ -21,11 +21,14 @@ function makeSync(send, onBlocked, options = {}) {
   let suppressPauseUntil = 0;
   let lastPlayAttemptAt = 0;
   let driftRateActive = false;
+  let syncSuspended = false; // True during ads so ad timestamps never corrupt the room
 
-  const DRIFT_HARD_PLAYING = Number.isFinite(options.hardDrift) ? options.hardDrift : 0.65;
-  const DRIFT_HARD_PAUSED = Number.isFinite(options.pausedDrift) ? options.pausedDrift : 0.15;
-  const DRIFT_SOFT = 0.15;
-  const ECHO_TOLERANCE = 0.75;
+  let hardDriftPlaying = Number.isFinite(options.hardDrift) ? options.hardDrift : 0.65;
+  let hardDriftPaused = Number.isFinite(options.pausedDrift) ? options.pausedDrift : 0.15;
+  let softDrift = Number.isFinite(options.softDrift) ? options.softDrift : 0.15;
+  let rateStep = Number.isFinite(options.rateStep) ? options.rateStep : 0.05;
+  let allowRateAdjust = options.allowRateAdjust !== false;
+  const ECHO_TOLERANCE = Number.isFinite(options.echoTolerance) ? options.echoTolerance : 0.75;
   const RATE_EPS = 0.08;
 
   const now = () => Date.now() + offset;
@@ -113,14 +116,14 @@ function makeSync(send, onBlocked, options = {}) {
   }
 
   function apply() {
-    if (stopped || !v || !state || v.readyState < 1) return;
+    if (stopped || syncSuspended || !v || !state || v.readyState < 1) return;
 
     const targetRate = state.rate || 1;
     driftRateActive = false;
     safeSetRate(targetRate);
 
     const t = Math.min(expected(), getDuration());
-    const threshold = state.playing ? DRIFT_HARD_PLAYING : DRIFT_HARD_PAUSED;
+    const threshold = state.playing ? hardDriftPlaying : hardDriftPaused;
     if (Math.abs((v.currentTime || 0) - t) > threshold) {
       seek(t);
     }
@@ -146,7 +149,7 @@ function makeSync(send, onBlocked, options = {}) {
   }
 
   function local(e) {
-    if (stopped || !v || v.readyState < 1) return;
+    if (stopped || syncSuspended || !v || v.readyState < 1) return;
 
     const ts = Date.now();
     if (e.type === 'seeked' && ts < suppressSeekUntil) {
@@ -202,7 +205,7 @@ function makeSync(send, onBlocked, options = {}) {
   }
 
   const timer = setInterval(() => {
-    if (stopped || !v || !state || !state.playing || blocked) return;
+    if (stopped || syncSuspended || !v || !state || !state.playing || blocked) return;
     if (v.seeking || v.readyState < 3 || ended()) return;
 
     if (v.paused) {
@@ -211,18 +214,18 @@ function makeSync(send, onBlocked, options = {}) {
     }
 
     const d = expected() - (v.currentTime || 0);
-    if (Math.abs(d) > DRIFT_HARD_PLAYING) {
+    if (Math.abs(d) > hardDriftPlaying) {
       driftRateActive = false;
       seek(expected());
-    } else if (Math.abs(d) > DRIFT_SOFT) {
+    } else if (allowRateAdjust && Math.abs(d) > softDrift) {
       driftRateActive = true;
-      safeSetRate((state.rate || 1) * (d > 0 ? 1.05 : 0.95));
+      safeSetRate((state.rate || 1) * (d > 0 ? 1 + rateStep : 1 - rateStep));
     } else if (driftRateActive) {
       driftRateActive = false;
       safeSetRate(state.rate || 1);
     }
     notifyStatus();
-  }, 1000);
+  }, 1200);
 
   return {
     attach(video) {
@@ -312,7 +315,23 @@ function makeSync(send, onBlocked, options = {}) {
       state = null;
       blocked = false;
       driftRateActive = false;
+      syncSuspended = false;
       notifyStatus();
+    },
+
+    // Tune drift thresholds dynamically (e.g. gentler on YouTube so it stops re-buffering).
+    configure(next = {}) {
+      if (Number.isFinite(next.hardDrift)) hardDriftPlaying = next.hardDrift;
+      if (Number.isFinite(next.pausedDrift)) hardDriftPaused = next.pausedDrift;
+      if (Number.isFinite(next.softDrift)) softDrift = next.softDrift;
+      if (Number.isFinite(next.rateStep)) rateStep = next.rateStep;
+      if (typeof next.allowRateAdjust === 'boolean') allowRateAdjust = next.allowRateAdjust;
+    },
+
+    // Freeze sync locally (used during YouTube ads so ad times never drag the room).
+    setSuspended(flag) {
+      syncSuspended = !!flag;
+      if (!syncSuspended && v && state) apply();
     },
 
     ping() {
