@@ -6,10 +6,16 @@
   <meta name="theme-color" content="#0b0d12">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta property="og:title" content="Watch Party">
+  <meta property="og:description" content="Watch movies, YouTube, and streams together in tight sync with voice chat.">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="/icon.svg">
+  <meta name="twitter:card" content="summary">
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <title>Watch Party</title>
   <link rel="stylesheet" href="/styles.css">
+  <style id="subStyleTag"></style>
 </head>
 <body>
   <main id="lobby">
@@ -64,6 +70,7 @@
 
     <div class="workspace">
       <section class="stage-col">
+        <div id="wakeBanner" class="wake-banner" hidden>Waking server… free tier takes ~20–30s on first visit.</div>
         <!-- Host Settings Drawer -->
         <div id="hostDrawer" class="panel" hidden>
           <div class="panel-head">
@@ -127,6 +134,7 @@
               <button id="rMute" class="small ghost">Mute</button>
               <input id="rVol" type="range" min="0" max="1" step="0.05" value="1">
               <button id="rFull" class="small ghost">Full</button>
+              <button id="rPip" class="small ghost">PiP</button>
               <button id="rReconnect" class="small ghost">Retry</button>
             </div>
           </div>
@@ -137,11 +145,13 @@
           <div class="audio-group">
             <button id="voiceJoinBtn" class="small primary">🎙 Join Voice</button>
             <button id="voiceMuteBtn" class="small ghost" hidden>Mute</button>
+            <button id="hpBtn" class="small ghost" hidden title="Toggle headphones badge">🎧</button>
             <button id="pttBtn" class="small ghost" hidden title="Hold to talk (or hold V)">Hold Talk</button>
             <label class="toggle" id="pttToggleWrap" hidden><input type="checkbox" id="pttMode"> PTT</label>
-            <label class="toggle" id="duckToggleWrap" hidden><input type="checkbox" id="duckMode" checked> Duck movie</label>
+            <label class="toggle" id="duckToggleWrap" hidden><input type="checkbox" id="duckMode" checked> Duck</label>
           </div>
           <div class="audio-group">
+            <label class="toggle" title="Boost dialogue clarity on phone speakers"><input type="checkbox" id="vocalEq"> Clear Voice</label>
             <label class="slider-label" title="Boost movie volume up to 250%">
               Boost
               <input id="movieBoost" type="range" min="1" max="2.5" step="0.1" value="1">
@@ -210,6 +220,16 @@
             </div>
             <div id="queueList" class="queue-list"></div>
           </div>
+          <div style="border-top:1px solid var(--border);padding-top:8px">
+            <div class="panel-head" style="margin-bottom:5px">
+              <span class="hint"><strong>Shared Watchlist</strong></span>
+            </div>
+            <div class="row">
+              <input id="wlTitle" type="text" placeholder="Movie/show title (or URL)">
+              <button id="wlAddBtn" class="small">+ Save</button>
+            </div>
+            <div id="wlList" class="queue-list" style="margin-top:6px"></div>
+          </div>
           <p id="linkWarn" class="hint warn" hidden></p>
         </div>
 
@@ -241,6 +261,9 @@
               </label>
               <button id="subMinus" class="small ghost" hidden title="Shift subtitles 0.5s earlier">-0.5s</button>
               <button id="subPlus" class="small ghost" hidden title="Shift subtitles 0.5s later">+0.5s</button>
+              <button id="subStyleBtn" class="small ghost" hidden>Style</button>
+              <button id="sendCopyBtn" class="small ghost" hidden title="Send exact lossless file copy via P2P DataChannel">Send Copy</button>
+              <button id="pipBtn" class="small ghost" hidden title="Picture-in-Picture">PiP</button>
               <select id="streamQuality" hidden title="Stream quality">
                 <option value="smooth">Smooth (1.2 Mbps)</option>
                 <option value="balanced" selected>Balanced (2.5 Mbps)</option>
@@ -250,6 +273,34 @@
               <button id="stopStreamFile" class="danger small" hidden>Stop</button>
               <button id="changeVideoBtn" class="small ghost">Change</button>
             </div>
+          </div>
+          <div id="subStyleBar" class="row" hidden>
+            <select id="subSize" title="Subtitle size">
+              <option value="0.9em">Small</option>
+              <option value="1.05em" selected>Normal</option>
+              <option value="1.3em">Large</option>
+              <option value="1.55em">XL</option>
+            </select>
+            <select id="subColor" title="Subtitle color">
+              <option value="#ffffff" selected>White</option>
+              <option value="#f5c451">Yellow</option>
+            </select>
+            <select id="subBg" title="Subtitle background">
+              <option value="rgba(11,13,18,0.88)" selected>Dark box</option>
+              <option value="rgba(11,13,18,0.45)">Soft box</option>
+              <option value="transparent">No box</option>
+            </select>
+          </div>
+          <div id="xferBanner" class="panel" style="padding:8px;background:var(--surface-2)" hidden>
+            <div class="panel-head">
+              <span id="xferText" class="hint"></span>
+              <div class="row">
+                <button id="xferAcceptBtn" class="small primary" hidden>Accept</button>
+                <button id="xferPlayBtn" class="small primary" hidden>Play now</button>
+                <button id="xferSaveBtn" class="small ghost" hidden>Save</button>
+              </div>
+            </div>
+            <div id="xferBarWrap" class="progress-bar-wrap" hidden><div id="xferBarFill" class="progress-bar-fill"></div></div>
           </div>
           <div id="resumeBanner" class="panel-head" hidden>
             <span id="resumeText" class="hint"></span>
@@ -276,8 +327,17 @@
             <span id="unreadBadge" class="peer-tag ok" hidden></span>
           </div>
           <div id="log"></div>
+          <div id="pollCreator" class="panel" style="padding:8px;background:var(--surface-2)" hidden>
+            <input id="pollQ" type="text" placeholder="Question (e.g. What next?)">
+            <input id="pollOpts" type="text" placeholder="Options separated by comma">
+            <div class="row">
+              <button id="pollSendBtn" class="small primary">Post poll</button>
+              <button id="pollCancelBtn" class="small ghost">Cancel</button>
+            </div>
+          </div>
           <div id="reacts" class="reacts"></div>
           <div class="chat-input">
+            <button id="pollOpenBtn" class="small ghost" title="Create a poll">Poll</button>
             <button id="dropTsBtn" class="small ghost" title="Tag current movie timestamp">⏱</button>
             <input id="msg" placeholder="Message…" maxlength="400" enterkeyhint="send">
             <button id="say" class="primary">Send</button>

@@ -27,14 +27,20 @@
 
   // Core room state
   let ws = null, sync = null, myId = null, roomCode = '', myName = '', roomPassword = '';
-  let myReady = false, isHost = false, peers = [], queue = [];
+  let myReady = false, isHost = false, peers = [], queue = [], watchlist = [];
   let roomSettings = { hostId: null, lockControls: false, autoPauseBuffer: false, hasPassword: false };
-  let intentionallyLeft = false, reconnectTimer = null, reconnectAttempts = 0;
+  let intentionallyLeft = false, reconnectTimer = null, reconnectAttempts = 0, wakeTimer = null;
   let pingTimer = null, statusTimer = null, statsTimer = null, ytPollTimer = null;
   let toastTimer = null, hudTimer = null, fsToastTimer = null, bufferNoticeTimer = null, countdownTimer = null;
   let localIsBuffering = false, pausedByAd = false, pausedByBuffer = false;
   let lastShownState = null, lastSysText = '', lastSysAt = 0;
   let tagCurrentTimestamp = false;
+  let currentLocalFile = null; // Kept for P2P DataChannel "Send Copy"
+
+  // P2P DataChannel file transfer state
+  let xferPC = null, xferDC = null, xferPeerId = null;
+  let xferRecvChunks = [], xferRecvMeta = null, xferRecvBytes = 0, xferResultBlobUrl = null;
+  let pendingFileOffer = null;
 
   // Player & media state
   let player = null, sharedUrl = null, currentObjectUrl = null, currentMediaKey = '';
@@ -50,12 +56,14 @@
   let isSeekingSlider = false;
   let prevStatsBytes = 0, prevStatsAt = 0, prevLoss = 0, prevRecv = 0, lossStrikes = 0;
 
-  // Built-in WebRTC Voice + VAD + PTT + Movie Ducking
-  let inVoice = false, voiceMuted = false, pttActive = false, voiceStream = null;
+  // Built-in WebRTC Voice + VAD + PTT + Movie Ducking + Vocal EQ + Per-peer Mute
+  let inVoice = false, voiceMuted = false, pttActive = false, myHeadphones = false, voiceStream = null;
   const voicePCs = new Map(); // peerId -> { pc, pendingIce, audioEl, speaking }
+  const locallyMutedPeers = new Set();
   let vadTimer = null, activeSpeakers = new Set();
   let audioCtx = null, movieGainLevel = 1, isDuckingNow = false;
-  const boostedEls = new WeakMap();
+  const boostedEls = new WeakMap(); // videoEl -> { gain, highpass, presence }
+  const pollEls = new Map(); // pollId -> DOM node
 
   // Helpers
   const fmtTime = sec => {
@@ -132,10 +140,51 @@
     $('stopStreamScreen').hidden = !hostScreen;
     $('streamQuality').hidden = !(hostFile || hostScreen);
     $('subBtnWrap').hidden = !(isLocal || hostFile);
+    $('sendCopyBtn').hidden = !currentLocalFile;
+    $('pipBtn').hidden = !(document.pictureInPictureEnabled && (player instanceof HTMLVideoElement));
     const hasSub = !!currentSubRawVtt && (isLocal || hostFile);
     $('subMinus').hidden = !hasSub;
     $('subPlus').hidden = !hasSub;
+    $('subStyleBtn').hidden = !hasSub;
+    if (!hasSub) $('subStyleBar').hidden = true;
     if (!hostFile && !hostScreen && mode !== 'stream-viewer') $('streamStats').hidden = true;
+  }
+
+  function applySubtitleStyle() {
+    const size = $('subSize')?.value || '1.05em';
+    const color = $('subColor')?.value || '#ffffff';
+    const bg = $('subBg')?.value || 'rgba(11,13,18,0.88)';
+    $('subStyleTag').textContent = `#screen video::cue { font-size: ${size}; color: ${color}; background: ${bg}; }`;
+  }
+
+  function updateMediaSession(title) {
+    if (!('mediaSession' in navigator)) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({ title: title || 'Watch Party', artist: `Room ${roomCode}` });
+      navigator.mediaSession.setActionHandler('play', () => {
+        if (mode === 'stream-viewer' && activeStream?.canSeek) send({ t: 'host-ctl', action: 'play' });
+        else player?.play?.().catch(() => {});
+      });
+      navigator.mediaSession.setActionHandler('pause', () => {
+        if (mode === 'stream-viewer' && activeStream?.canSeek) send({ t: 'host-ctl', action: 'pause' });
+        else player?.pause?.();
+      });
+      navigator.mediaSession.setActionHandler('seekbackward', () => {
+        if (mode === 'stream-viewer' && activeStream?.canSeek) send({ t: 'host-ctl', action: 'seekBy', value: -10 });
+        else if (player) player.currentTime = Math.max(0, (player.currentTime || 0) - 10);
+      });
+      navigator.mediaSession.setActionHandler('seekforward', () => {
+        if (mode === 'stream-viewer' && activeStream?.canSeek) send({ t: 'host-ctl', action: 'seekBy', value: 10 });
+        else if (player) player.currentTime = Math.min(player.duration || Infinity, (player.currentTime || 0) + 10);
+      });
+    } catch {}
+  }
+
+  function togglePiP() {
+    const v = player instanceof HTMLVideoElement ? player : viewerVideoEl;
+    if (!v || !document.pictureInPictureEnabled) return toast('PiP is not supported on this video.');
+    if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+    else v.requestPictureInPicture().catch(() => toast('Start playing the video first to use PiP.'));
   }
   function showEmptyStage() {
     clearStage();
@@ -202,25 +251,34 @@
 
   function updateEffectiveGain() {
     if (!(player instanceof HTMLVideoElement)) return;
-    const gain = boostedEls.get(player);
-    if (!gain) return;
+    const nodes = boostedEls.get(player);
+    if (!nodes) return;
     const duck = $('duckMode')?.checked && isDuckingNow;
-    gain.gain.value = duck ? Math.min(movieGainLevel, 0.35) : movieGainLevel;
+    nodes.gain.gain.value = duck ? Math.min(movieGainLevel, 0.35) : movieGainLevel;
+    const vocalOn = !!$('vocalEq')?.checked;
+    nodes.highpass.frequency.value = vocalOn ? 115 : 10;
+    nodes.presence.gain.value = vocalOn ? 6 : 0;
   }
   function applyMovieBoost(videoEl) {
     if (!(videoEl instanceof HTMLVideoElement)) return;
-    if (movieGainLevel <= 1.01 && !isDuckingNow && !boostedEls.has(videoEl)) return;
+    const vocalOn = !!$('vocalEq')?.checked;
+    if (movieGainLevel <= 1.01 && !isDuckingNow && !vocalOn && !boostedEls.has(videoEl)) return;
     try {
       const Ctx = window.AudioContext || window.webkitAudioContext;
       if (!Ctx) return;
       if (!audioCtx) audioCtx = new Ctx();
       if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
-      let gain = boostedEls.get(videoEl);
-      if (!gain) {
+      let nodes = boostedEls.get(videoEl);
+      if (!nodes) {
         const src = audioCtx.createMediaElementSource(videoEl);
-        gain = audioCtx.createGain();
-        src.connect(gain); gain.connect(audioCtx.destination);
-        boostedEls.set(videoEl, gain);
+        const highpass = audioCtx.createBiquadFilter();
+        highpass.type = 'highpass'; highpass.frequency.value = 10;
+        const presence = audioCtx.createBiquadFilter();
+        presence.type = 'peaking'; presence.frequency.value = 2600; presence.Q.value = 1.1; presence.gain.value = 0;
+        const gain = audioCtx.createGain();
+        src.connect(highpass); highpass.connect(presence); presence.connect(gain); gain.connect(audioCtx.destination);
+        nodes = { gain, highpass, presence };
+        boostedEls.set(videoEl, nodes);
       }
       updateEffectiveGain();
     } catch {}
@@ -282,6 +340,57 @@
     });
   }
 
+  function renderWatchlist() {
+    const list = $('wlList'); list.replaceChildren();
+    watchlist.forEach(item => {
+      const row = document.createElement('div'); row.className = 'queue-item';
+      const label = document.createElement('span');
+      label.textContent = item.title;
+      if (item.watched) label.classList.add('watched-item');
+      label.style.cursor = 'pointer'; label.title = 'Toggle watched';
+      label.onclick = () => send({ t: 'watchlist-toggle', id: item.id });
+      const btns = document.createElement('div'); btns.style.display = 'flex'; btns.style.gap = '4px';
+      if (item.url) {
+        const q = document.createElement('button'); q.className = 'kick-btn'; q.textContent = '+Q'; q.title = 'Add to queue';
+        q.onclick = () => send({ t: 'queue-add', url: item.url, title: item.title });
+        btns.append(q);
+      }
+      const w = document.createElement('button'); w.className = 'kick-btn'; w.textContent = item.watched ? '↺' : '✓';
+      w.onclick = () => send({ t: 'watchlist-toggle', id: item.id });
+      const rm = document.createElement('button'); rm.className = 'kick-btn'; rm.textContent = '×';
+      rm.onclick = () => send({ t: 'watchlist-remove', id: item.id });
+      btns.append(w, rm);
+      row.append(label, btns); list.append(row);
+    });
+  }
+
+  function renderPoll(poll) {
+    if (!poll?.id) return;
+    let card = pollEls.get(poll.id);
+    if (!card) {
+      card = document.createElement('div'); card.className = 'poll-card';
+      pollEls.set(poll.id, card);
+      $('log').append(card);
+      $('log').scrollTop = $('log').scrollHeight;
+    }
+    card.replaceChildren();
+    const q = document.createElement('div'); q.className = 'poll-q'; q.textContent = `📊 ${poll.question}`;
+    card.append(q);
+    const total = poll.options.reduce((sum, o) => sum + (o.votes?.length || 0), 0);
+    poll.options.forEach((opt, idx) => {
+      const count = opt.votes?.length || 0;
+      const pct = total ? Math.round((count / total) * 100) : 0;
+      const btn = document.createElement('button'); btn.className = 'poll-opt';
+      if (opt.votes?.includes(myId)) btn.classList.add('voted');
+      const bar = document.createElement('div'); bar.className = 'poll-bar'; bar.style.width = `${pct}%`;
+      const lbl = document.createElement('span'); lbl.textContent = opt.label;
+      const num = document.createElement('span'); num.textContent = `${count} (${pct}%)`;
+      btn.append(bar, lbl, num);
+      btn.onclick = () => send({ t: 'poll-vote', pollId: poll.id, optionIdx: idx });
+      card.append(btn);
+    });
+  }
+
   function runCountdown(startAt) {
     clearInterval(countdownTimer);
     const ov = $('countdownOverlay'); const num = $('countdownNum');
@@ -331,7 +440,24 @@
       chip.append(av, label);
 
       if (p.streaming) { const t = document.createElement('span'); t.className = 'peer-tag'; t.style.color = '#fb7185'; t.textContent = 'LIVE'; chip.append(t); }
-      else if (p.inVoice) { const t = document.createElement('span'); t.className = 'peer-tag ok'; t.textContent = p.muted ? '🔇' : '🎙'; chip.append(t); }
+      else if (p.inVoice) {
+        const icon = (p.headphones ? '🎧' : '') + (p.muted ? '🔇' : '🎙');
+        if (p.id !== myId) {
+          const mb = document.createElement('button');
+          const lm = locallyMutedPeers.has(p.id);
+          mb.className = lm ? 'mute-peer-btn muted' : 'mute-peer-btn';
+          mb.textContent = lm ? '🔇' : icon;
+          mb.title = lm ? `Unmute ${p.name} for you` : `Mute ${p.name} for you`;
+          mb.onclick = () => {
+            if (locallyMutedPeers.has(p.id)) locallyMutedPeers.delete(p.id); else locallyMutedPeers.add(p.id);
+            const vp = voicePCs.get(p.id); if (vp?.audioEl) vp.audioEl.muted = locallyMutedPeers.has(p.id);
+            renderPeers();
+          };
+          chip.append(mb);
+        } else {
+          const t = document.createElement('span'); t.className = 'peer-tag ok'; t.textContent = icon; chip.append(t);
+        }
+      }
       else if (p.ready) { const t = document.createElement('span'); t.className = 'peer-tag ok'; t.textContent = '✓'; chip.append(t); }
       else if (p.isHost) { const t = document.createElement('span'); t.className = 'peer-tag'; t.textContent = '★'; chip.append(t); }
 
@@ -505,7 +631,8 @@
     }
 
     let mediaSrc = src;
-    if (localFile) { revokeObjectUrl(); currentObjectUrl = URL.createObjectURL(localFile); mediaSrc = currentObjectUrl; }
+    if (localFile) { currentLocalFile = localFile; revokeObjectUrl(); currentObjectUrl = URL.createObjectURL(localFile); mediaSrc = currentObjectUrl; }
+    else { currentLocalFile = null; }
 
     const v = document.createElement('video');
     v.controls = true; v.playsInline = true; v.preload = 'auto';
@@ -544,6 +671,7 @@
 
     if (currentSubRawVtt) applyCurrentSubtitles();
     sync.attach(v);
+    updateMediaSession(label || localFile?.name || 'Watch Party');
     setStageBadge(isLocal ? 'Lossless local sync' : (isHls ? 'Synced HLS' : 'Synced link'));
     $('fileInfo').textContent = label || (isLocal ? localFile?.name || 'Local movie' : src);
     showView('active');
@@ -746,6 +874,7 @@
       return;
     }
 
+    currentLocalFile = file;
     currentObjectUrl = URL.createObjectURL(file); v.src = currentObjectUrl;
     if (currentSubRawVtt) { player = v; applyCurrentSubtitles(); }
     $('screen').append(v); player = v; outboundVideoEl = v; mode = 'stream-host'; outboundMode = 'file';
@@ -934,7 +1063,7 @@
     startVadLoop._local = null;
     send({ t: 'voice-state', inVoice: false, muted: false });
     $('voiceJoinBtn').textContent = '🎙 Join Voice'; $('voiceJoinBtn').classList.add('primary'); $('voiceJoinBtn').classList.remove('danger');
-    $('voiceMuteBtn').hidden = true; $('pttBtn').hidden = true; $('pttToggleWrap').hidden = true; $('duckToggleWrap').hidden = true; $('voiceVolWrap').hidden = true;
+    $('voiceMuteBtn').hidden = true; $('hpBtn').hidden = true; $('pttBtn').hidden = true; $('pttToggleWrap').hidden = true; $('duckToggleWrap').hidden = true; $('voiceVolWrap').hidden = true;
   }
   async function toggleVoice() {
     if (inVoice) return leaveVoice();
@@ -944,10 +1073,10 @@
     catch (err) { toast(err?.name === 'NotAllowedError' ? 'Mic permission denied.' : `Mic error: ${err.message}`); return; }
     inVoice = true; voiceMuted = false; pttActive = false;
     $('voiceJoinBtn').textContent = 'Leave Voice'; $('voiceJoinBtn').classList.remove('primary'); $('voiceJoinBtn').classList.add('danger');
-    $('voiceMuteBtn').hidden = false; $('pttToggleWrap').hidden = false; $('duckToggleWrap').hidden = false; $('voiceVolWrap').hidden = false;
+    $('voiceMuteBtn').hidden = false; $('hpBtn').hidden = false; $('pttToggleWrap').hidden = false; $('duckToggleWrap').hidden = false; $('voiceVolWrap').hidden = false;
     $('pttBtn').hidden = !$('pttMode').checked;
     applyMicEnabled(); startVadLoop();
-    send({ t: 'voice-state', inVoice: true, muted: false });
+    send({ t: 'voice-state', inVoice: true, muted: false, headphones: myHeadphones });
     for (const p of peers) if (p.id !== myId && p.inVoice) maybeVoicePC(p.id, myId < p.id);
   }
   async function maybeVoicePC(targetId, offerer) {
@@ -977,6 +1106,107 @@
     else if (data.type === 'ice' && data.candidate) { const c = new RTCIceCandidate(data.candidate); e.pc.remoteDescription ? e.pc.addIceCandidate(c).catch(() => {}) : e.pendingIce.push(c); }
   }
 
+  function closeXfer() {
+    if (xferDC) { try { xferDC.close(); } catch {} xferDC = null; }
+    if (xferPC) { try { xferPC.close(); } catch {} xferPC = null; }
+    xferPeerId = null;
+  }
+
+  async function startFileTransferTo(targetPeerId) {
+    if (!currentLocalFile) return toast('Load a local movie first.');
+    closeXfer();
+    await refreshIce();
+    xferPeerId = targetPeerId;
+    const pc = new RTCPeerConnection({ iceServers });
+    xferPC = pc;
+    const dc = pc.createDataChannel('wp-file', { ordered: true });
+    xferDC = dc;
+    dc.bufferedAmountLowThreshold = 256 * 1024;
+
+    pc.onicecandidate = e => { if (e.candidate) send({ t: 'xfer-signal', to: targetPeerId, data: { type: 'ice', candidate: e.candidate } }); };
+    dc.onopen = async () => {
+      const file = currentLocalFile;
+      dc.send(JSON.stringify({ meta: true, name: file.name, size: file.size, mime: file.type || 'video/mp4' }));
+      $('xferBanner').hidden = false; $('xferBarWrap').hidden = false;
+      $('xferAcceptBtn').hidden = true; $('xferPlayBtn').hidden = true; $('xferSaveBtn').hidden = true;
+      const CHUNK = 65536;
+      let offset = 0;
+      const startTs = Date.now();
+      while (offset < file.size && dc.readyState === 'open') {
+        if (dc.bufferedAmount > 2 * 1024 * 1024) {
+          await new Promise(r => { dc.onbufferedamountlow = () => { dc.onbufferedamountlow = null; r(); }; setTimeout(r, 80); });
+        }
+        const slice = await file.slice(offset, offset + CHUNK).arrayBuffer();
+        dc.send(slice);
+        offset += slice.byteLength;
+        const pct = Math.min(100, Math.round((offset / file.size) * 100));
+        const mbps = ((offset * 8) / Math.max(0.2, (Date.now() - startTs) / 1000) / 1e6).toFixed(1);
+        $('xferText').textContent = `Sending "${file.name}": ${pct}% (${mbps} Mbps)`;
+        $('xferBarFill').style.width = `${pct}%`;
+      }
+      if (offset >= file.size) $('xferText').textContent = `Sent "${file.name}" (100% lossless!)`;
+    };
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    send({ t: 'xfer-signal', to: targetPeerId, data: { type: 'offer', sdp: pc.localDescription } });
+  }
+
+  async function handleXferSignal(msg) {
+    const { from, data } = msg; if (!from || !data) return;
+    if (data.type === 'offer') {
+      closeXfer(); await refreshIce();
+      xferPeerId = from; xferRecvChunks = []; xferRecvBytes = 0; xferRecvMeta = null;
+      const pc = new RTCPeerConnection({ iceServers }); xferPC = pc;
+      pc.onicecandidate = e => { if (e.candidate) send({ t: 'xfer-signal', to: from, data: { type: 'ice', candidate: e.candidate } }); };
+      pc.ondatachannel = ev => {
+        const dc = ev.channel; xferDC = dc; dc.binaryType = 'arraybuffer';
+        dc.onmessage = m => {
+          if (typeof m.data === 'string') {
+            const parsed = JSON.parse(m.data);
+            if (parsed.meta) {
+              xferRecvMeta = parsed;
+              $('xferBanner').hidden = false; $('xferBarWrap').hidden = false;
+              $('xferAcceptBtn').hidden = true; $('xferPlayBtn').hidden = true; $('xferSaveBtn').hidden = true;
+            }
+            return;
+          }
+          xferRecvChunks.push(m.data);
+          xferRecvBytes += m.data.byteLength;
+          if (xferRecvMeta?.size) {
+            const pct = Math.min(100, Math.round((xferRecvBytes / xferRecvMeta.size) * 100));
+            $('xferText').textContent = `Receiving "${xferRecvMeta.name}": ${pct}%`;
+            $('xferBarFill').style.width = `${pct}%`;
+            if (xferRecvBytes >= xferRecvMeta.size) {
+              const blob = new Blob(xferRecvChunks, { type: xferRecvMeta.mime || 'video/mp4' });
+              const fileObj = new File([blob], xferRecvMeta.name || 'movie.mp4', { type: blob.type });
+              if (xferResultBlobUrl) URL.revokeObjectURL(xferResultBlobUrl);
+              xferResultBlobUrl = URL.createObjectURL(blob);
+              $('xferText').textContent = `Received "${fileObj.name}" (lossless!)`;
+              $('xferPlayBtn').hidden = false; $('xferSaveBtn').hidden = false;
+              $('xferPlayBtn').onclick = () => {
+                playDirectOrHls(null, false, v => {
+                  const d = Number.isFinite(v.duration) ? v.duration : 0;
+                  send({ t: 'file-info', duration: d });
+                }, true, fileObj, fileObj.name);
+              };
+              $('xferSaveBtn').onclick = () => {
+                const a = document.createElement('a'); a.href = xferResultBlobUrl; a.download = fileObj.name; a.click();
+              };
+            }
+          }
+        };
+      };
+      await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      send({ t: 'xfer-signal', to: from, data: { type: 'answer', sdp: pc.localDescription } });
+    } else if (data.type === 'answer' && xferPC) {
+      await xferPC.setRemoteDescription(new RTCSessionDescription(data.sdp)).catch(() => {});
+    } else if (data.type === 'ice' && data.candidate && xferPC) {
+      await xferPC.addIceCandidate(new RTCIceCandidate(data.candidate)).catch(() => {});
+    }
+  }
+
   // ---------- WebSocket Connection ----------
 
   function connect() {
@@ -984,11 +1214,14 @@
     clearTimeout(reconnectTimer);
     if (ws) { const old = ws; ws = null; old.onopen = old.onmessage = old.onerror = old.onclose = null; try { old.close(); } catch {} }
     setConn('warn', 'Connecting…');
+    clearTimeout(wakeTimer);
+    wakeTimer = setTimeout(() => { $('wakeBanner').hidden = false; }, 3500);
     const localWs = new WebSocket(location.origin.replace(/^http/, 'ws'));
     ws = localWs;
 
     localWs.onopen = () => {
       if (localWs !== ws || intentionallyLeft) return;
+      clearTimeout(wakeTimer); $('wakeBanner').hidden = true;
       reconnectAttempts = 0; setConn('ok', 'Connected');
       send({ t: 'join', room: roomCode, name: myName, kind: 'web', clientId: CLIENT_ID, password: roomPassword });
       ensureSync().ping();
@@ -1003,9 +1236,14 @@
           leaveRoom(); $('lobbyError').hidden = false; $('lobbyError').textContent = `Removed from room by ${m.byName || 'host'}.`; break;
         case 'welcome':
           myId = m.id; peers = m.peers || []; roomSettings = m.settings || roomSettings; queue = m.queue || [];
+          watchlist = m.watchlist || [];
           activeStream = m.stream || null;
           if (m.subtitle?.vtt) { currentSubRawVtt = m.subtitle.vtt; currentSubName = m.subtitle.name || 'Subtitles'; subOffsetSec = 0; }
-          renderPeers(); renderQueue();
+          renderPeers(); renderQueue(); renderWatchlist();
+          if (Array.isArray(m.chatHistory) && m.chatHistory.length && !$('log').children.length) {
+            for (const c of m.chatHistory) addLog(c.text, c.name, false, c.name === myName, c.at, c.timestamp);
+          }
+          if (Array.isArray(m.polls)) { for (const p of m.polls) renderPoll(p); }
           if (activeStream && activeStream.hostId !== myId) { if (mode !== 'stream-viewer' || !viewerPC) { prepareViewerStage(activeStream); send({ t: 'stream-request' }); } }
           else if (m.video) openSharedUrl(m.video, m.videoMeta);
           if (m.state) sync?.receive(m.state);
@@ -1013,6 +1251,28 @@
         case 'peers':
           peers = m.peers || []; if (m.settings) roomSettings = m.settings; if (m.stream) activeStream = m.stream; renderPeers(); break;
         case 'queue': queue = m.queue || []; renderQueue(); break;
+        case 'watchlist': watchlist = m.watchlist || []; renderWatchlist(); break;
+        case 'poll': renderPoll(m.poll); break;
+        case 'file-offer':
+          pendingFileOffer = m;
+          $('xferBanner').hidden = false; $('xferBarWrap').hidden = true;
+          $('xferPlayBtn').hidden = true; $('xferSaveBtn').hidden = true;
+          $('xferAcceptBtn').hidden = false;
+          const mb = ((m.size || 0) / (1024 * 1024)).toFixed(0);
+          $('xferText').textContent = `${m.byName} wants to send "${m.name}" (${mb} MB lossless)`;
+          $('xferAcceptBtn').onclick = () => {
+            $('xferAcceptBtn').hidden = true;
+            $('xferText').textContent = 'Connecting P2P transfer…';
+            send({ t: 'file-accept', to: m.from });
+          };
+          showView('active');
+          break;
+        case 'file-accept':
+          if (m.from) startFileTransferTo(m.from).catch(err => toast(`Transfer failed: ${err.message}`));
+          break;
+        case 'xfer-signal':
+          handleXferSignal(m).catch(err => toast(`Transfer error: ${err.message}`));
+          break;
         case 'subtitle':
           if (m.vtt && m.from !== myId) {
             currentSubRawVtt = m.vtt; currentSubName = m.name || 'Subtitles'; subOffsetSec = 0;
@@ -1098,10 +1358,11 @@
   function leaveRoom() {
     intentionallyLeft = true;
     clearTimeout(reconnectTimer); clearInterval(pingTimer); clearInterval(countdownTimer);
-    stopStreaming(true); leaveVoice(); closeViewerPC(); clearStage(); revokeSubUrl();
+    stopStreaming(true); leaveVoice(); closeViewerPC(); closeXfer(); clearStage(); revokeSubUrl();
+    clearTimeout(wakeTimer); $('wakeBanner').hidden = true;
     sync?.stop(); sync = null;
     if (ws) { const old = ws; ws = null; old.onopen = old.onmessage = old.onerror = old.onclose = null; try { old.close(); } catch {} }
-    sharedUrl = null; activeStream = null; peers = []; queue = []; myId = null; currentSubRawVtt = '';
+    sharedUrl = null; activeStream = null; peers = []; queue = []; watchlist = []; pollEls.clear(); myId = null; currentSubRawVtt = ''; currentLocalFile = null;
     $('room').hidden = true; $('lobby').hidden = false; $('hostDrawer').hidden = true;
     history.replaceState(null, '', location.pathname);
   }
@@ -1153,7 +1414,57 @@
   $('stopStreamScreen').onclick = () => stopStreaming(true);
   $('streamQuality').onchange = () => { for (const e of hostPCs.values()) applyVideoQuality(e.pc); toast(`Quality: ${getPreset().label}`); };
 
-  // Subtitles (shared across room + +/- 0.5s shift)
+  // Subtitles (shared across room + +/- 0.5s shift + style controls)
+  $('subStyleBtn').onclick = () => { $('subStyleBar').hidden = !$('subStyleBar').hidden; };
+  $('subSize').onchange = applySubtitleStyle;
+  $('subColor').onchange = applySubtitleStyle;
+  $('subBg').onchange = applySubtitleStyle;
+  applySubtitleStyle();
+
+  // Send lossless copy via WebRTC DataChannel
+  $('sendCopyBtn').onclick = () => {
+    if (!currentLocalFile) return toast('Pick a local movie first.');
+    if (currentLocalFile.size > 800 * 1024 * 1024) {
+      toast('Warning: large file (>800 MB) — may fill mobile browser RAM.');
+    }
+    send({ t: 'file-offer', name: currentLocalFile.name, size: currentLocalFile.size, mime: currentLocalFile.type || 'video/mp4' });
+    toast('Offered file copy to room!');
+  };
+
+  // Picture-in-Picture
+  $('pipBtn').onclick = togglePiP;
+  $('rPip').onclick = togglePiP;
+
+  // Watchlist
+  $('wlAddBtn').onclick = () => {
+    const raw = $('wlTitle').value.trim(); if (!raw) return;
+    const isUrl = /^https?:\/\//i.test(raw);
+    send({ t: 'watchlist-add', title: isUrl ? (raw.split('/').pop() || raw) : raw, url: isUrl ? raw : '' });
+    $('wlTitle').value = '';
+  };
+
+  // Polls
+  $('pollOpenBtn').onclick = () => { $('pollCreator').hidden = !$('pollCreator').hidden; };
+  $('pollCancelBtn').onclick = () => { $('pollCreator').hidden = true; };
+  $('pollSendBtn').onclick = () => {
+    const question = $('pollQ').value.trim();
+    const options = $('pollOpts').value.split(',').map(s => s.trim()).filter(Boolean);
+    if (!question || options.length < 2) return toast('Enter a question and at least 2 options separated by commas.');
+    send({ t: 'poll-create', question, options });
+    $('pollQ').value = ''; $('pollOpts').value = ''; $('pollCreator').hidden = true;
+  };
+
+  // Headphones badge + Dialogue Clarity Vocal EQ
+  $('hpBtn').onclick = () => {
+    myHeadphones = !myHeadphones;
+    $('hpBtn').classList.toggle('active', myHeadphones);
+    send({ t: 'voice-state', inVoice, muted: voiceMuted, headphones: myHeadphones });
+  };
+  $('vocalEq').onchange = () => {
+    if (player instanceof HTMLVideoElement) applyMovieBoost(player);
+    updateEffectiveGain();
+    toast($('vocalEq').checked ? 'Dialogue clarity ON' : 'Dialogue clarity OFF');
+  };
   $('subFile').onchange = async e => {
     const f = e.target.files?.[0]; e.target.value = ''; if (!f) return;
     try {

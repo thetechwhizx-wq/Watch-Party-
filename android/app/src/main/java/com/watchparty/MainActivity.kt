@@ -60,9 +60,12 @@ class MainActivity : Activity() {
 
     private val REQ_FILE_CHOOSER = 1001
     private val REQ_MIC_PERMISSION = 1002
+    private val REQ_LAN_FILE = 1003
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingMicRequest: PermissionRequest? = null
     private lateinit var audioManager: AudioManager
+    private lateinit var lanServer: LanFileServer
+    private var lanSharingUrl: String? = null
     private var speakerForced = false
 
     private lateinit var web: WebView
@@ -108,6 +111,7 @@ class MainActivity : Activity() {
         window.navigationBarColor = surface
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         volumeControlStream = AudioManager.STREAM_MUSIC
+        lanServer = LanFileServer(this)
 
         val prefs = getPreferences(MODE_PRIVATE)
         server = prefs.getString("server", "https://watch-party-pw7h.onrender.com") ?: server
@@ -276,6 +280,7 @@ class MainActivity : Activity() {
             connect()
         }
         showHome()
+        checkForApkUpdate(silent = true)
     }
 
     private fun setupWeb() {
@@ -642,6 +647,28 @@ class MainActivity : Activity() {
                 toast("Saved as Favorite!")
             }
         }
+
+        if (lanSharingUrl == null) {
+            items.add("Share movie on Wi-Fi (LAN lossless)")
+            actions.add {
+                val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "video/*"
+                }
+                @Suppress("DEPRECATION")
+                startActivityForResult(Intent.createChooser(intent, "Pick movie for Wi-Fi LAN"), REQ_LAN_FILE)
+            }
+        } else {
+            items.add("Stop Wi-Fi LAN sharing")
+            actions.add {
+                lanServer.stop()
+                lanSharingUrl = null
+                toast("Stopped Wi-Fi LAN server")
+            }
+        }
+
+        items.add("Check for APK update")
+        actions.add { checkForApkUpdate(silent = false) }
 
         items.add("Speakerphone boost: ${if (speakerForced) "ON (loud)" else "AUTO"}")
         actions.add {
@@ -1212,7 +1239,66 @@ class MainActivity : Activity() {
                 }
             } else null
             callback.onReceiveValue(uris)
+        } else if (requestCode == REQ_LAN_FILE && resultCode == RESULT_OK && data?.data != null) {
+            val uri = data.data!!
+            val res = lanServer.start(uri)
+            if (res == null) {
+                toast("Connect to Wi-Fi and pick a readable video file")
+            } else {
+                val (url, name) = res
+                lanSharingUrl = url
+                if (connected) {
+                    send(
+                        JSONObject()
+                            .put("t", "video")
+                            .put("url", url)
+                            .put("meta", JSONObject().put("title", "$name (Wi-Fi LAN)").put("source", "lan"))
+                            .toString()
+                    )
+                    toast("Sharing on Wi-Fi! Sent to room: $name")
+                } else {
+                    toast("LAN URL ready (join a room to send): $url")
+                }
+            }
         }
+    }
+
+    private fun checkForApkUpdate(silent: Boolean) {
+        val currentVersion = runCatching {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.0"
+        }.getOrDefault("0.0")
+        val req = Request.Builder()
+            .url("https://api.github.com/repos/thetechwhizx-wq/Watch-Party-/releases/latest")
+            .build()
+        client.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: java.io.IOException) {
+                if (!silent) runOnUiThread { toast("Could not check for updates") }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { r ->
+                    if (!r.isSuccessful) {
+                        if (!silent) runOnUiThread { toast("You're on v$currentVersion (no releases published yet)") }
+                        return
+                    }
+                    val body = r.body?.string() ?: return
+                    val json = runCatching { JSONObject(body) }.getOrNull() ?: return
+                    val tag = json.optString("tag_name", "").removePrefix("v")
+                    val pageUrl = json.optString("html_url", "https://github.com/thetechwhizx-wq/Watch-Party-/actions")
+                    runOnUiThread {
+                        if (tag.isNotEmpty() && tag != currentVersion) {
+                            AlertDialog.Builder(this@MainActivity)
+                                .setTitle("Update available: v$tag")
+                                .setMessage("You're running v$currentVersion. Open GitHub to download the latest APK?")
+                                .setPositiveButton("Open") { _, _ -> open(pageUrl) }
+                                .setNegativeButton("Later", null)
+                                .show()
+                        } else if (!silent) {
+                            toast("You're up to date (v$currentVersion)")
+                        }
+                    }
+                }
+            }
+        })
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -1246,6 +1332,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         cancelRetry()
+        lanServer.stop()
         chatDialog?.dismiss()
         val ws = socket
         socket = null

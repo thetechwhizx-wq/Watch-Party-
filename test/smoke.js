@@ -42,7 +42,7 @@ function connectWs(port) {
       if (idx >= 0) return Promise.resolve(queue.splice(idx, 1)[0]);
       return new Promise((res, rej) => {
         const timer = setTimeout(() => {
-          rej(new Error(`Timed out waiting for WS message; queued=${JSON.stringify(queue)}`));
+          rej(new Error(`Timed out waiting for ${pred.toString()}; queued=${JSON.stringify(queue)}`));
         }, timeoutMs);
         waiters.push({ pred, resolve: res, timer });
       });
@@ -151,7 +151,7 @@ async function testSyncEngine() {
 async function testServer() {
   const port = 3456;
   const child = spawn(process.execPath, [path.join(ROOT, 'server/index.js')], {
-    env: { ...process.env, PORT: String(port) },
+    env: { ...process.env, PORT: String(port), DISABLE_PERSISTENCE: '1' },
     stdio: ['ignore', 'pipe', 'pipe']
   });
 
@@ -208,7 +208,7 @@ async function testServer() {
     const friend2Welcome = await friend2.next(m => m.t === 'welcome');
     assert.strictEqual(friend2Welcome.peers.length, 2, 'Reconnect with same clientId must stay at 2 peers');
     friend2.close();
-    await host.next(m => m.t === 'peers' && m.peers.length === 1);
+    await host.next(m => m.t === 'chat' && typeof m.text === 'string' && m.text.includes('left (1 connected)'));
     // Re-join cleanly for remaining assertions
     const friendRejoin = await connectWs(port);
     friendRejoin.sendJson({ t: 'join', room: 'smoke-room', name: 'Friend', kind: 'web', clientId: 'tab-friend-2' });
@@ -247,6 +247,35 @@ async function testServer() {
     friendRejoin.sendJson({ t: 'chat', text: 'best scene', timestamp: 255 });
     const tsChat = await host.next(m => m.t === 'chat' && m.timestamp === 255);
     assert.strictEqual(tsChat.text, 'best scene');
+
+    // Dynamic Open Graph room invite preview
+    const ogRes = await httpGet(port, '/?room=movie99');
+    assert.strictEqual(ogRes.status, 200);
+    assert.ok(ogRes.body.includes('Watch Party — Room movie99'), 'OG title should include room code');
+
+    // Quick Poll + Vote
+    host.sendJson({ t: 'poll-create', question: 'What next?', options: ['Sci-Fi', 'Comedy'] });
+    const pollMsg = await friendRejoin.next(m => m.t === 'poll');
+    assert.strictEqual(pollMsg.poll.options.length, 2);
+    friendRejoin.sendJson({ t: 'poll-vote', pollId: pollMsg.poll.id, optionIdx: 1 });
+    const voted = await host.next(m => m.t === 'poll' && m.poll.options[1].votes.length === 1);
+    assert.ok(voted, 'Vote should update poll tally');
+
+    // Shared Watchlist
+    host.sendJson({ t: 'watchlist-add', title: 'Interstellar', url: 'https://youtu.be/zSWdZVtXT7E' });
+    const wlMsg = await friendRejoin.next(m => m.t === 'watchlist');
+    assert.strictEqual(wlMsg.watchlist[0].title, 'Interstellar');
+
+    // P2P DataChannel file transfer signaling
+    host.sendJson({ t: 'file-offer', name: 'ep1.mp4', size: 12345678, mime: 'video/mp4' });
+    const fOffer = await friendRejoin.next(m => m.t === 'file-offer');
+    assert.strictEqual(fOffer.name, 'ep1.mp4');
+    friendRejoin.sendJson({ t: 'file-accept', to: hostWelcome.id });
+    const fAcc = await host.next(m => m.t === 'file-accept');
+    assert.strictEqual(fAcc.from, fWelcome.id);
+    host.sendJson({ t: 'xfer-signal', to: fWelcome.id, data: { type: 'ice', candidate: { candidate: 'x' } } });
+    const xSig = await friendRejoin.next(m => m.t === 'xfer-signal');
+    assert.strictEqual(xSig.from, hostWelcome.id);
 
     // Host room settings: password blocks unauthorized joiner
     host.sendJson({ t: 'room-settings', lockControls: false, password: 'secret' });

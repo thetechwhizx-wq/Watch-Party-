@@ -6,6 +6,9 @@ const { WebSocketServer } = require('ws');
 
 const PORT = Number(process.env.PORT) || 3000;
 const ROOT_DIR = path.resolve(__dirname, '..');
+const DATA_DIR = path.join(ROOT_DIR, 'data');
+const STORE_FILE = path.join(DATA_DIR, 'rooms.json');
+const PERSIST_ENABLED = process.env.DISABLE_PERSISTENCE !== '1';
 
 // Explicit allowlist of static files served by the HTTP server.
 const STATIC_FILES = new Map([
@@ -19,6 +22,58 @@ const STATIC_FILES = new Map([
 ]);
 
 const rooms = new Map();
+const persistedRooms = new Map(); // code -> { queue, watchlist, polls, chatHistory, updatedAt }
+let saveTimer = null;
+
+function loadStore() {
+  if (!PERSIST_ENABLED) return;
+  try {
+    if (!fs.existsSync(STORE_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
+    if (raw && typeof raw === 'object') {
+      for (const [code, data] of Object.entries(raw)) {
+        if (data && typeof data === 'object') persistedRooms.set(code, data);
+      }
+    }
+  } catch (err) {
+    console.warn('Could not load persisted rooms:', err.message);
+  }
+}
+
+function flushStore() {
+  if (!PERSIST_ENABLED) return;
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    // Snapshot active rooms into persistedRooms map
+    for (const [code, r] of rooms.entries()) {
+      persistedRooms.set(code, {
+        queue: r.queue.slice(0, 30),
+        watchlist: r.watchlist.slice(0, 50),
+        polls: r.polls.slice(-10),
+        chatHistory: r.chatHistory.slice(-50),
+        updatedAt: Date.now()
+      });
+    }
+    // Keep at most 100 most recent rooms to bound disk usage
+    const entries = [...persistedRooms.entries()]
+      .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0))
+      .slice(0, 100);
+    const obj = Object.fromEntries(entries);
+    const tmp = `${STORE_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(obj), 'utf8');
+    fs.renameSync(tmp, STORE_FILE);
+  } catch (err) {
+    console.warn('Could not save rooms store:', err.message);
+  }
+}
+
+function scheduleSave() {
+  if (!PERSIST_ENABLED) return;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(flushStore, 1500);
+}
+
+loadStore();
 
 function safeId(bytes = 6) {
   return crypto.randomBytes(bytes).toString('hex');
@@ -26,6 +81,10 @@ function safeId(bytes = 6) {
 
 function clean(value, maxLength) {
   return String(value ?? '').slice(0, maxLength);
+}
+
+function escapeHtml(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
 function cleanUrl(value) {
@@ -41,9 +100,7 @@ function send(ws, message) {
 
 function broadcast(room, message, excludeWs = null) {
   for (const peer of room.peers.values()) {
-    if (peer.ws !== excludeWs) {
-      send(peer.ws, message);
-    }
+    if (peer.ws !== excludeWs) send(peer.ws, message);
   }
 }
 
@@ -56,6 +113,7 @@ function roomPeersSummary(room) {
     ready: !!p.ready,
     inVoice: !!p.inVoice,
     muted: !!p.muted,
+    headphones: !!p.headphones,
     fileDuration: Number.isFinite(p.fileDuration) && p.fileDuration > 0 ? p.fileDuration : 0,
     streaming: !!(room.stream && room.stream.hostId === p.id)
   }));
@@ -82,19 +140,23 @@ function broadcastPeers(room) {
 function getOrCreateRoom(code) {
   let room = rooms.get(code);
   if (!room) {
+    const saved = persistedRooms.get(code) || {};
     room = {
       code,
       hostId: null,
       password: '',
       lockControls: false,
       autoPauseBuffer: false,
-      peers: new Map(), // peerId -> { id, clientId, ws, name, kind, ready, inVoice, muted, fileDuration }
+      peers: new Map(),
       state: null,
       video: null,
       videoMeta: null,
-      queue: [], // [{ id, url, title, by }]
-      subtitle: null, // { name, vtt, by }
-      stream: null, // { hostId, hostName, mode, title, duration, canSeek, startedAt }
+      queue: Array.isArray(saved.queue) ? saved.queue.slice(0, 30) : [],
+      watchlist: Array.isArray(saved.watchlist) ? saved.watchlist.slice(0, 50) : [],
+      polls: Array.isArray(saved.polls) ? saved.polls.slice(-10) : [],
+      chatHistory: Array.isArray(saved.chatHistory) ? saved.chatHistory.slice(-50) : [],
+      subtitle: null,
+      stream: null,
       seq: 0
     };
     rooms.set(code, room);
@@ -103,14 +165,21 @@ function getOrCreateRoom(code) {
 }
 
 function canControl(room, peerId) {
-  if (!room.lockControls) return true;
-  return room.hostId === peerId;
+  return !room.lockControls || room.hostId === peerId;
 }
 
 function assignNextHost(room) {
   if (room.hostId && room.peers.has(room.hostId)) return;
   const first = room.peers.keys().next();
   room.hostId = first.done ? null : first.value;
+}
+
+function pushChat(room, msg) {
+  if (!msg.system) {
+    room.chatHistory.push(msg);
+    if (room.chatHistory.length > 50) room.chatHistory.shift();
+    scheduleSave();
+  }
 }
 
 function removePeerFromRoom(room, peerId, silent = false) {
@@ -121,25 +190,24 @@ function removePeerFromRoom(room, peerId, silent = false) {
   const wasStreaming = room.stream && room.stream.hostId === peerId;
   if (wasStreaming && !silent) {
     room.stream = null;
-    broadcast(room, {
-      t: 'stream-stop',
-      hostId: peerId,
-      reason: `${existing.name} disconnected`
-    });
+    broadcast(room, { t: 'stream-stop', hostId: peerId, reason: `${existing.name} disconnected` });
   }
 
   if (room.peers.size > 0) {
     assignNextHost(room);
     broadcastPeers(room);
     if (!silent) {
-      broadcast(room, {
-        t: 'chat',
-        name: '•',
-        system: true,
-        text: `${existing.name} left (${room.peers.size} connected)`
-      });
+      broadcast(room, { t: 'chat', name: '•', system: true, text: `${existing.name} left (${room.peers.size} connected)` });
     }
   } else {
+    persistedRooms.set(room.code, {
+      queue: room.queue.slice(0, 30),
+      watchlist: room.watchlist.slice(0, 50),
+      polls: room.polls.slice(-10),
+      chatHistory: room.chatHistory.slice(-50),
+      updatedAt: Date.now()
+    });
+    scheduleSave();
     rooms.delete(room.code);
   }
 }
@@ -157,23 +225,18 @@ function loadRoomVideo(room, url, byName, fromId, meta = null) {
   room.state = null;
 
   broadcastPeers(room);
-  broadcast(room, {
-    t: 'video',
-    url,
-    from: fromId,
-    by: byName,
-    meta: room.videoMeta || undefined
-  });
+  broadcast(room, { t: 'video', url, from: fromId, by: byName, meta: room.videoMeta || undefined });
 }
 
 const server = http.createServer((req, res) => {
-  let pathname = '/';
+  let reqUrl;
   try {
-    pathname = new URL(req.url, 'http://localhost').pathname;
+    reqUrl = new URL(req.url, 'http://localhost');
   } catch {
     res.writeHead(400);
     return res.end('Bad request');
   }
+  const pathname = reqUrl.pathname;
 
   if (pathname === '/api/ice') {
     const iceServers = [
@@ -186,29 +249,15 @@ const server = http.createServer((req, res) => {
       if (process.env.TURN_CREDENTIAL) turn.credential = process.env.TURN_CREDENTIAL;
       iceServers.push(turn);
     }
-    res.writeHead(200, {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store'
-    });
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     return res.end(JSON.stringify({ iceServers }));
   }
 
   if (pathname === '/health') {
     let totalPeers = 0;
     for (const r of rooms.values()) totalPeers += r.peers.size;
-    res.writeHead(200, {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store'
-    });
-    return res.end(
-      JSON.stringify({
-        status: 'ok',
-        service: 'watch-party-server',
-        rooms: rooms.size,
-        peers: totalPeers,
-        time: Date.now()
-      })
-    );
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify({ status: 'ok', service: 'watch-party-server', rooms: rooms.size, peers: totalPeers, time: Date.now() }));
   }
 
   const entry = STATIC_FILES.get(pathname);
@@ -223,32 +272,38 @@ const server = http.createServer((req, res) => {
     return res.end('File not found');
   }
 
-  res.writeHead(200, {
-    'Content-Type': entry.type,
-    'Cache-Control': 'no-cache'
-  });
+  // Dynamic Open Graph title/description for WhatsApp/Discord room invite previews.
+  if (pathname === '/' || pathname === '/index.html') {
+    const roomParam = clean(reqUrl.searchParams.get('room') || '', 48).trim();
+    if (roomParam) {
+      try {
+        let html = fs.readFileSync(filePath, 'utf8');
+        const safeRoom = escapeHtml(roomParam);
+        html = html
+          .replace(/content="Watch Party"/g, `content="Watch Party — Room ${safeRoom}"`)
+          .replace(/<title>Watch Party<\/title>/, `<title>Watch Party — Room ${safeRoom}</title>`);
+        res.writeHead(200, { 'Content-Type': entry.type, 'Cache-Control': 'no-cache' });
+        return res.end(html);
+      } catch {}
+    }
+  }
+
+  res.writeHead(200, { 'Content-Type': entry.type, 'Cache-Control': 'no-cache' });
   fs.createReadStream(filePath).pipe(res);
 });
 
 // 256 KB accommodates shared .srt/.vtt subtitle files and WebRTC SDP payloads.
-const wss = new WebSocketServer({
-  server,
-  maxPayload: 262144
-});
+const wss = new WebSocketServer({ server, maxPayload: 262144 });
 
-// Periodically terminate dead/half-open mobile sockets so room counts stay accurate.
 const heartbeatInterval = setInterval(() => {
   for (const ws of wss.clients) {
-    if (ws.isAlive === false) {
-      try { ws.terminate(); } catch {}
-      continue;
-    }
+    if (ws.isAlive === false) { try { ws.terminate(); } catch {} continue; }
     ws.isAlive = false;
     try { ws.ping(); } catch {}
   }
 }, 25000);
 
-wss.on('close', () => clearInterval(heartbeatInterval));
+wss.on('close', () => { clearInterval(heartbeatInterval); flushStore(); });
 
 wss.on('connection', ws => {
   ws.isAlive = true;
@@ -260,30 +315,19 @@ wss.on('connection', ws => {
   let closed = false;
 
   const counts = { general: 0, signal: 0, ctl: 0 };
-  const resetTimer = setInterval(() => {
-    counts.general = 0;
-    counts.signal = 0;
-    counts.ctl = 0;
-  }, 1000);
+  const resetTimer = setInterval(() => { counts.general = 0; counts.signal = 0; counts.ctl = 0; }, 1000);
 
   ws.on('message', raw => {
     let message;
-    try {
-      message = JSON.parse(raw);
-    } catch {
-      return;
-    }
+    try { message = JSON.parse(raw); } catch { return; }
     if (!message || typeof message !== 'object') return;
-
     const type = message.t;
 
-    // Heartbeat
     if (type === 'ping') {
       if (++counts.general > 40) return;
       return send(ws, { t: 'pong', c: message.c, s: Date.now() });
     }
 
-    // Join room
     if (type === 'join') {
       if (room) return;
       const code = clean(message.room, 48).trim();
@@ -297,7 +341,6 @@ wss.on('connection', ws => {
 
       const targetRoom = getOrCreateRoom(code);
 
-      // Deduplicate reconnects from the exact same tab
       let replacedExisting = false;
       let wasHost = false;
       if (clientId) {
@@ -316,19 +359,15 @@ wss.on('connection', ws => {
         }
       }
 
-      // Enforce room password for genuinely new joiners (skip when replacing own socket)
       if (!replacedExisting && targetRoom.password && attemptPwd !== targetRoom.password) {
         send(ws, { t: 'join-error', message: 'Wrong room password. Ask the host for the password.' });
         return;
       }
 
       room = targetRoom;
-      peer = { id: peerId, clientId, ws, name, kind, replaced: false, ready: false, inVoice: false, muted: false, fileDuration: 0 };
+      peer = { id: peerId, clientId, ws, name, kind, replaced: false, ready: false, inVoice: false, muted: false, headphones: false, fileDuration: 0 };
       room.peers.set(peerId, peer);
-
-      if (!room.hostId || wasHost) {
-        room.hostId = peerId;
-      }
+      if (!room.hostId || wasHost) room.hostId = peerId;
 
       send(ws, {
         t: 'welcome',
@@ -337,6 +376,9 @@ wss.on('connection', ws => {
         peers: roomPeersSummary(room),
         settings: roomSettingsSummary(room),
         queue: room.queue,
+        watchlist: room.watchlist,
+        polls: room.polls,
+        chatHistory: room.chatHistory.slice(-25),
         subtitle: room.subtitle ? { name: room.subtitle.name, by: room.subtitle.by, vtt: room.subtitle.vtt } : null,
         stream: room.stream,
         video: room.video,
@@ -344,29 +386,18 @@ wss.on('connection', ws => {
         state: room.state
       });
 
-      // Backwards-compatible replay for legacy extension / Android clients
-      if (room.video) {
-        send(ws, { t: 'video', url: room.video, meta: room.videoMeta || undefined });
-      }
-      if (room.state) {
-        send(ws, room.state);
-      }
+      if (room.video) send(ws, { t: 'video', url: room.video, meta: room.videoMeta || undefined });
+      if (room.state) send(ws, room.state);
 
       broadcastPeers(room);
       if (!replacedExisting) {
-        broadcast(room, {
-          t: 'chat',
-          name: '•',
-          system: true,
-          text: `${name} joined (${room.peers.size} connected)`
-        });
+        broadcast(room, { t: 'chat', name: '•', system: true, text: `${name} joined (${room.peers.size} connected)` });
       }
       return;
     }
 
     if (!room || !peer) return;
 
-    // Rename
     if (type === 'rename') {
       if (++counts.general > 10) return;
       const nextName = clean(message.name, 28).trim();
@@ -377,7 +408,6 @@ wss.on('connection', ws => {
       return;
     }
 
-    // Host room settings (playback lock, auto-pause on buffer, optional password)
     if (type === 'room-settings') {
       if (++counts.general > 10) return;
       if (room.hostId !== peerId) return;
@@ -389,7 +419,6 @@ wss.on('connection', ws => {
       return;
     }
 
-    // Host kick peer
     if (type === 'kick') {
       if (++counts.general > 10) return;
       if (room.hostId !== peerId) return;
@@ -404,25 +433,74 @@ wss.on('connection', ws => {
       return;
     }
 
-    // Chat (supports optional clickable video timestamp moment!)
     if (type === 'chat') {
       if (++counts.general > 20) return;
       const text = clean(message.text, 400).trim();
       if (!text) return;
-      const payload = {
-        t: 'chat',
-        from: peerId,
-        name: peer.name,
-        text,
-        at: Date.now()
-      };
-      if (Number.isFinite(message.timestamp) && message.timestamp >= 0) {
-        payload.timestamp = Math.round(message.timestamp);
-      }
+      const payload = { t: 'chat', from: peerId, name: peer.name, text, at: Date.now() };
+      if (Number.isFinite(message.timestamp) && message.timestamp >= 0) payload.timestamp = Math.round(message.timestamp);
+      pushChat(room, payload);
       return broadcast(room, payload);
     }
 
-    // Shared video URL
+    // Quick "What to Watch?" Polls
+    if (type === 'poll-create') {
+      if (++counts.general > 30) return;
+      const question = clean(message.question, 140).trim();
+      const rawOpts = Array.isArray(message.options) ? message.options : [];
+      const options = rawOpts.map(o => clean(o, 60).trim()).filter(Boolean).slice(0, 4);
+      if (!question || options.length < 2) return;
+      const poll = { id: safeId(4), question, by: peer.name, options: options.map(label => ({ label, votes: [] })), createdAt: Date.now() };
+      room.polls.push(poll);
+      if (room.polls.length > 10) room.polls.shift();
+      scheduleSave();
+      broadcast(room, { t: 'poll', poll });
+      return;
+    }
+
+    if (type === 'poll-vote') {
+      if (++counts.general > 20) return;
+      const poll = room.polls.find(p => p.id === clean(message.pollId, 16));
+      const idx = Number(message.optionIdx);
+      if (!poll || !Number.isInteger(idx) || idx < 0 || idx >= poll.options.length) return;
+      for (const opt of poll.options) opt.votes = opt.votes.filter(v => v !== peerId);
+      poll.options[idx].votes.push(peerId);
+      scheduleSave();
+      broadcast(room, { t: 'poll', poll });
+      return;
+    }
+
+    // Shared Watchlist ("Watch Later")
+    if (type === 'watchlist-add') {
+      if (++counts.general > 15) return;
+      const title = clean(message.title, 100).trim();
+      const url = cleanUrl(message.url);
+      if (!title && !url) return;
+      if (room.watchlist.length >= 50) return;
+      room.watchlist.push({ id: safeId(4), title: title || url, url, by: peer.name, watched: false });
+      scheduleSave();
+      broadcast(room, { t: 'watchlist', watchlist: room.watchlist });
+      return;
+    }
+
+    if (type === 'watchlist-toggle') {
+      if (++counts.general > 20) return;
+      const item = room.watchlist.find(w => w.id === clean(message.id, 16));
+      if (!item) return;
+      item.watched = !item.watched;
+      scheduleSave();
+      broadcast(room, { t: 'watchlist', watchlist: room.watchlist });
+      return;
+    }
+
+    if (type === 'watchlist-remove') {
+      if (++counts.general > 20) return;
+      room.watchlist = room.watchlist.filter(w => w.id !== clean(message.id, 16));
+      scheduleSave();
+      broadcast(room, { t: 'watchlist', watchlist: room.watchlist });
+      return;
+    }
+
     if (type === 'video') {
       if (++counts.general > 20) return;
       if (!canControl(room, peerId)) return;
@@ -434,20 +512,18 @@ wss.on('connection', ws => {
     if (type === 'video-clear') {
       if (++counts.general > 10) return;
       if (!canControl(room, peerId)) return;
-      room.video = null;
-      room.videoMeta = null;
-      room.state = null;
+      room.video = null; room.videoMeta = null; room.state = null;
       broadcast(room, { t: 'video-clear', from: peerId, by: peer.name });
       return;
     }
 
-    // Synced Queue / Playlist ("Up Next")
     if (type === 'queue-add') {
       if (++counts.general > 20) return;
       const url = cleanUrl(message.url);
       if (!url || room.queue.length >= 30) return;
       const title = clean(message.title, 100).trim() || url;
       room.queue.push({ id: safeId(4), url, title, by: peer.name });
+      scheduleSave();
       broadcast(room, { t: 'queue', queue: room.queue });
       broadcast(room, { t: 'chat', name: '•', system: true, text: `${peer.name} queued "${title}"` });
       return;
@@ -456,8 +532,8 @@ wss.on('connection', ws => {
     if (type === 'queue-remove') {
       if (++counts.general > 20) return;
       if (!canControl(room, peerId)) return;
-      const id = clean(message.id, 16);
-      room.queue = room.queue.filter(q => q.id !== id);
+      room.queue = room.queue.filter(q => q.id !== clean(message.id, 16));
+      scheduleSave();
       broadcast(room, { t: 'queue', queue: room.queue });
       return;
     }
@@ -467,14 +543,14 @@ wss.on('connection', ws => {
       if (!canControl(room, peerId)) return;
       const next = room.queue.shift();
       if (!next) return;
+      scheduleSave();
       broadcast(room, { t: 'queue', queue: room.queue });
       loadRoomVideo(room, next.url, peer.name, peerId, { title: next.title, source: 'queue' });
       return;
     }
 
-    // Shared .srt / .vtt subtitles (only one person needs to pick the subtitle file!)
     if (type === 'subtitle-share') {
-      if (++counts.general > 5) return;
+      if (++counts.general > 30) return;
       const subName = clean(message.name, 100).trim() || 'Subtitles';
       const vtt = clean(message.vtt, 220000);
       if (!vtt.startsWith('WEBVTT')) return;
@@ -484,14 +560,12 @@ wss.on('connection', ws => {
       return;
     }
 
-    // Ready check toggle — auto-triggers shared 3-2-1 countdown when everyone (>=2) is ready!
     if (type === 'ready') {
       if (++counts.general > 15) return;
       peer.ready = !!message.ready;
       broadcastPeers(room);
       const list = [...room.peers.values()];
       if (peer.ready && list.length >= 2 && list.every(p => p.ready)) {
-        // Reset ready flags right after firing countdown
         for (const p of list) p.ready = false;
         broadcastPeers(room);
         broadcast(room, { t: 'countdown', seconds: 3, startAt: Date.now() + 3100, byName: 'Everyone' });
@@ -499,15 +573,13 @@ wss.on('connection', ws => {
       return;
     }
 
-    // Manual 3-2-1 countdown trigger
     if (type === 'countdown') {
-      if (++counts.general > 6) return;
+      if (++counts.general > 30) return;
       if (!canControl(room, peerId)) return;
       broadcast(room, { t: 'countdown', seconds: 3, startAt: Date.now() + 3100, byName: peer.name });
       return;
     }
 
-    // Local file duration report
     if (type === 'file-info') {
       if (++counts.general > 15) return;
       peer.fileDuration = Number.isFinite(message.duration) && message.duration > 0 ? Math.round(message.duration) : 0;
@@ -515,50 +587,65 @@ wss.on('connection', ws => {
       return;
     }
 
-    // Ad / buffering notification
+    // Background P2P Episode Transfer (WebRTC DataChannel signaling)
+    if (type === 'file-offer') {
+      if (++counts.general > 30) return;
+      const name = clean(message.name, 160).trim() || 'movie.mp4';
+      const size = Number(message.size) || 0;
+      const mime = clean(message.mime, 80) || 'video/mp4';
+      broadcast(room, { t: 'file-offer', from: peerId, byName: peer.name, name, size, mime }, ws);
+      return;
+    }
+
+    if (type === 'file-accept') {
+      if (++counts.general > 10) return;
+      const target = room.peers.get(clean(message.to, 32));
+      if (!target || target.id === peerId) return;
+      send(target.ws, { t: 'file-accept', from: peerId, byName: peer.name });
+      return;
+    }
+
+    if (type === 'xfer-signal') {
+      if (++counts.signal > 150) return;
+      const target = room.peers.get(clean(message.to, 32));
+      if (!target || target.id === peerId || !message.data || typeof message.data !== 'object') return;
+      send(target.ws, { t: 'xfer-signal', from: peerId, data: message.data });
+      return;
+    }
+
     if (type === 'peer-status') {
       if (++counts.general > 20) return;
       const status = clean(message.status, 16);
       if (!['ad', 'buffering', 'ok'].includes(status)) return;
-      broadcast(room, {
-        t: 'peer-status',
-        from: peerId,
-        byName: peer.name,
-        status,
-        active: !!message.active
-      }, ws);
+      broadcast(room, { t: 'peer-status', from: peerId, byName: peer.name, status, active: !!message.active }, ws);
       return;
     }
 
-    // Voice Chat presence
     if (type === 'voice-state') {
       if (++counts.general > 20) return;
       const joined = !!message.inVoice;
       const wasInVoice = peer.inVoice;
       peer.inVoice = joined;
       peer.muted = !!message.muted;
+      if (typeof message.headphones === 'boolean') peer.headphones = message.headphones;
       broadcastPeers(room);
       if (joined && !wasInVoice) broadcast(room, { t: 'voice-joined', from: peerId, byName: peer.name }, ws);
       else if (!joined && wasInVoice) broadcast(room, { t: 'voice-left', from: peerId, byName: peer.name }, ws);
       return;
     }
 
-    // Dedicated Voice Chat WebRTC signaling
     if (type === 'voice-signal') {
       if (++counts.signal > 150) return;
-      const to = clean(message.to, 32);
-      const target = room.peers.get(to);
+      const target = room.peers.get(clean(message.to, 32));
       if (!target || target.id === peerId || !message.data || typeof message.data !== 'object') return;
       send(target.ws, { t: 'voice-signal', from: peerId, data: message.data });
       return;
     }
 
-    // Playback synchronization
     if (type === 'ctl') {
       if (++counts.ctl > 30) return;
       if (!canControl(room, peerId)) return;
       if (!Number.isFinite(message.time) || !Number.isFinite(message.rate)) return;
-
       const now = Date.now();
       room.state = {
         t: 'state',
@@ -573,26 +660,13 @@ wss.on('connection', ws => {
       return broadcast(room, room.state);
     }
 
-    // WebRTC stream lifecycle
     if (type === 'stream-start') {
       if (++counts.general > 10) return;
       const mode = message.mode === 'screen' ? 'screen' : 'file';
       const title = clean(message.title, 140).trim() || (mode === 'screen' ? 'Shared Screen' : 'Local Video');
       const duration = Number.isFinite(message.duration) && message.duration > 0 ? message.duration : 0;
-
-      room.video = null;
-      room.videoMeta = null;
-      room.state = null;
-      room.stream = {
-        hostId: peerId,
-        hostName: peer.name,
-        mode,
-        title,
-        duration,
-        canSeek: mode === 'file',
-        startedAt: Date.now()
-      };
-
+      room.video = null; room.videoMeta = null; room.state = null;
+      room.stream = { hostId: peerId, hostName: peer.name, mode, title, duration, canSeek: mode === 'file', startedAt: Date.now() };
       broadcastPeers(room);
       broadcast(room, { t: 'stream-start', stream: room.stream });
       broadcast(room, { t: 'chat', name: '•', system: true, text: `${peer.name} started streaming "${title}"` });
@@ -633,13 +707,7 @@ wss.on('connection', ws => {
       if (!host) return;
       const action = clean(message.action, 16);
       if (!['play', 'pause', 'toggle', 'seek', 'seekBy', 'rate'].includes(action)) return;
-      send(host.ws, {
-        t: 'host-ctl',
-        from: peerId,
-        by: peer.name,
-        action,
-        value: Number.isFinite(message.value) ? message.value : undefined
-      });
+      send(host.ws, { t: 'host-ctl', from: peerId, by: peer.name, action, value: Number.isFinite(message.value) ? message.value : undefined });
       return;
     }
 
@@ -654,8 +722,7 @@ wss.on('connection', ws => {
 
     if (type === 'signal') {
       if (++counts.signal > 150) return;
-      const to = clean(message.to, 32);
-      const target = room.peers.get(to);
+      const target = room.peers.get(clean(message.to, 32));
       if (!target || target.id === peerId || !message.data || typeof message.data !== 'object') return;
       send(target.ws, { t: 'signal', from: peerId, data: message.data });
     }
@@ -669,15 +736,10 @@ wss.on('connection', ws => {
     removePeerFromRoom(room, peerId, false);
   });
 
-  ws.on('error', err => {
-    console.error('WebSocket error:', err.message);
-  });
+  ws.on('error', err => console.error('WebSocket error:', err.message));
 });
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`Watch Party server running on http://localhost:${PORT}`);
 });
-
-server.on('error', err => {
-  console.error('HTTP server error:', err);
-});
+server.on('error', err => console.error('HTTP server error:', err));
