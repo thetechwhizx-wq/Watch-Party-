@@ -11,10 +11,10 @@
   const REACTIONS = ['😂', '❤️', '😭', '🔥', '😮', '👏'];
   const QUALITY_ORDER = ['ultra', 'high', 'balanced', 'smooth'];
   const PRESETS = {
-    smooth: { maxBitrate: 1200000, degradation: 'maintain-framerate', label: 'Smooth (1.2 Mbps)' },
-    balanced: { maxBitrate: 2500000, degradation: 'balanced', label: 'Balanced (2.5 Mbps)' },
-    high: { maxBitrate: 4500000, degradation: 'maintain-resolution', label: 'High (4.5 Mbps)' },
-    ultra: { maxBitrate: 8000000, degradation: 'maintain-resolution', label: 'Ultra (8 Mbps)' }
+    smooth: { maxBitrate: 1000000, scaleDown: 1.5, degradation: 'maintain-framerate', label: 'Smooth (1 Mbps)' },
+    balanced: { maxBitrate: 2200000, scaleDown: 1.25, degradation: 'maintain-framerate', label: 'Balanced (2.2 Mbps)' },
+    high: { maxBitrate: 4500000, scaleDown: 1, degradation: 'maintain-resolution', label: 'High (4.5 Mbps)' },
+    ultra: { maxBitrate: 8000000, scaleDown: 1, degradation: 'maintain-resolution', label: 'Ultra (8 Mbps)' }
   };
 
   const safeGet = (s, k) => { try { return s.getItem(k) || ''; } catch { return ''; } };
@@ -633,7 +633,7 @@
 
   // ---------- Standard WebRTC Quality + Adaptive Loss Step-down ----------
 
-  function applyVideoQuality(pc) {
+  function applyVideoQuality(pc, overrideScale = null) {
     const preset = getPreset();
     for (const s of pc.getSenders()) {
       if (s.track?.kind === 'video') {
@@ -642,6 +642,9 @@
           const p = s.getParameters();
           if (!p.encodings || !p.encodings.length) continue;
           p.encodings[0].maxBitrate = preset.maxBitrate;
+          // Downscale slightly on phones so the hardware encoder never chokes at 1080p/4K.
+          const scale = overrideScale || (IS_MOBILE ? Math.max(preset.scaleDown, 1.5) : preset.scaleDown);
+          p.encodings[0].scaleResolutionDownBy = scale;
           p.degradationPreference = preset.degradation;
           s.setParameters(p).catch(() => {});
         } catch {}
@@ -659,15 +662,21 @@
       if (!pc || pc.connectionState !== 'connected') return;
       try {
         const stats = await pc.getStats();
-        let bytes = 0, width = 0, height = 0, fps = 0, lost = 0, recv = 0;
+        let bytes = 0, width = 0, height = 0, fps = 0, lost = 0, recv = 0, fracLost = 0, limitReason = '', routeType = '';
         stats.forEach(r => {
           if (direction === 'out' && r.type === 'outbound-rtp' && r.kind === 'video') {
             bytes = r.bytesSent || 0; width = r.frameWidth || 0; height = r.frameHeight || 0; fps = Math.round(r.framesPerSecond || 0);
+            if (r.qualityLimitationReason && r.qualityLimitationReason !== 'none') limitReason = r.qualityLimitationReason;
           } else if (direction === 'in' && r.type === 'inbound-rtp' && r.kind === 'video') {
             bytes = r.bytesReceived || 0; width = r.frameWidth || 0; height = r.frameHeight || 0; fps = Math.round(r.framesPerSecond || 0);
             lost = r.packetsLost || 0; recv = r.packetsReceived || 0;
           } else if (direction === 'out' && r.type === 'remote-inbound-rtp' && r.kind === 'video') {
             lost = r.packetsLost || 0;
+            if (typeof r.fractionLost === 'number') fracLost = r.fractionLost;
+          } else if (r.type === 'candidate-pair' && r.state === 'succeeded' && r.nominated) {
+            const loc = stats.get(r.localCandidateId);
+            if (loc?.candidateType === 'relay') routeType = 'relay';
+            else if (loc?.candidateType) routeType = 'direct';
           }
         });
         const now = Date.now();
@@ -678,17 +687,22 @@
         }
         prevStatsBytes = bytes; prevStatsAt = now;
 
-        // Adaptive step-down on sustained packet loss for host outbound streams
-        if (direction === 'out' && lost > prevLoss) {
+        // Only step down on real sustained congestion (>4% packet loss or CPU bottleneck)
+        if (direction === 'out' && (fracLost > 0.04 || limitReason === 'cpu')) {
           lossStrikes++;
-          if (lossStrikes >= 3) {
+          if (lossStrikes >= 2) {
             lossStrikes = 0;
-            const idx = QUALITY_ORDER.indexOf($('streamQuality').value);
-            if (idx >= 0 && idx < QUALITY_ORDER.length - 1) {
-              const lower = QUALITY_ORDER[idx + 1];
-              $('streamQuality').value = lower;
-              for (const e of hostPCs.values()) applyVideoQuality(e.pc);
-              toast(`Network dip — switched to ${PRESETS[lower].label}`);
+            if (limitReason === 'cpu') {
+              for (const e of hostPCs.values()) applyVideoQuality(e.pc, 2);
+              toast('Phone encoder busy — lowered resolution for smoother video');
+            } else {
+              const idx = QUALITY_ORDER.indexOf($('streamQuality').value);
+              if (idx >= 0 && idx < QUALITY_ORDER.length - 1) {
+                const lower = QUALITY_ORDER[idx + 1];
+                $('streamQuality').value = lower;
+                for (const e of hostPCs.values()) applyVideoQuality(e.pc);
+                toast(`Network busy — stepped down to ${PRESETS[lower].label}`);
+              }
             }
           }
         } else {
@@ -697,8 +711,13 @@
         prevLoss = lost; prevRecv = recv;
 
         if (width && height) {
+          const tags = [
+            routeType ? `(${routeType})` : '',
+            limitReason ? `· ${limitReason} limit` : '',
+            fracLost > 0.01 ? `· ${Math.round(fracLost * 100)}% loss` : ''
+          ].filter(Boolean).join(' ');
           $('streamStats').hidden = false;
-          $('streamStats').textContent = `Live: ${width}×${height}${fps ? ` · ${fps} fps` : ''}${mbpsText}`;
+          $('streamStats').textContent = `Live: ${width}×${height}${fps ? ` · ${fps} fps` : ''}${mbpsText}${tags ? ` ${tags}` : ''}`;
         }
       } catch {}
     }, 2000);
@@ -930,18 +949,28 @@
       pc.onconnectionstatechange = () => {
         const entry = hostPCs.get(viewerId);
         if (pc.connectionState === 'connected') {
-          if (entry) entry.restarted = false;
+          if (entry) { clearTimeout(entry.discTimer); entry.discTimer = null; entry.restarted = false; }
           applyVideoQuality(pc);
           setSyncPill('Streaming live', 'live', true);
           startStatsMonitor(() => pc, 'out');
         } else if (pc.connectionState === 'disconnected' && entry && !entry.restarted) {
-          entry.restarted = true;
-          toast('Network hiccup — auto-reconnecting stream…');
-          hostCreateOffer(viewerId, true);
+          // Wait 4s before restarting ICE so brief mobile blips recover without freezing!
+          clearTimeout(entry.discTimer);
+          entry.discTimer = setTimeout(() => {
+            if (pc.connectionState === 'disconnected' && !entry.restarted) {
+              entry.restarted = true;
+              toast('Reconnecting stream…');
+              hostCreateOffer(viewerId, true);
+            }
+          }, 4000);
         } else if (pc.connectionState === 'failed') {
+          if (entry) clearTimeout(entry.discTimer);
           setSyncPill('P2P blocked — try Both Have File', 'bad', true);
           if (entry?.pc === pc) hostPCs.delete(viewerId);
-        } else if (pc.connectionState === 'closed' && entry?.pc === pc) hostPCs.delete(viewerId);
+        } else if (pc.connectionState === 'closed' && entry?.pc === pc) {
+          clearTimeout(entry.discTimer);
+          hostPCs.delete(viewerId);
+        }
       };
     }
 
@@ -1066,7 +1095,11 @@
       viewerPC = pc;
       const inbound = new MediaStream();
       pc.ontrack = e => {
-        try { if (e.receiver && 'jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 300; if (e.receiver && 'playoutDelayHint' in e.receiver) e.receiver.playoutDelayHint = 0.25; } catch {}
+        // Deep 1.2s shock-absorber buffer for smooth, jitter-free movie playback over Wi-Fi/4G.
+        try {
+          if (e.receiver && 'jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 1200;
+          if (e.receiver && 'playoutDelayHint' in e.receiver) e.receiver.playoutDelayHint = 1.0;
+        } catch {}
         viewerVideoEl.srcObject = (e.streams && e.streams[0]) ? e.streams[0] : (inbound.addTrack(e.track), inbound);
         applyMovieBoost(viewerVideoEl);
         viewerVideoEl.play().catch(err => {
@@ -1077,12 +1110,26 @@
         });
       };
       pc.onicecandidate = e => { if (e.candidate) send({ t: 'signal', to: fromId, data: { type: 'ice', candidate: e.candidate } }); };
+      let viewerDiscTimer = null;
       pc.onconnectionstatechange = () => {
         if (pc !== viewerPC) return;
-        if (pc.connectionState === 'connected') { setSyncPill('Live P2P', 'live', true); startStatsMonitor(() => viewerPC, 'in'); }
-        else if (pc.connectionState === 'connecting') setSyncPill('Connecting…', 'warn', true);
-        else if (pc.connectionState === 'disconnected') send({ t: 'stream-request', iceRestart: true });
-        else if (pc.connectionState === 'failed') setSyncPill('Stream blocked — tap Retry', 'bad', true);
+        if (pc.connectionState === 'connected') {
+          clearTimeout(viewerDiscTimer);
+          setSyncPill('Live P2P', 'live', true);
+          startStatsMonitor(() => viewerPC, 'in');
+        } else if (pc.connectionState === 'connecting') {
+          setSyncPill('Connecting…', 'warn', true);
+        } else if (pc.connectionState === 'disconnected') {
+          clearTimeout(viewerDiscTimer);
+          viewerDiscTimer = setTimeout(() => {
+            if (pc === viewerPC && pc.connectionState === 'disconnected') {
+              send({ t: 'stream-request', iceRestart: true });
+            }
+          }, 4000);
+        } else if (pc.connectionState === 'failed') {
+          clearTimeout(viewerDiscTimer);
+          setSyncPill('Stream blocked — tap Retry', 'bad', true);
+        }
       };
     }
 
@@ -1585,6 +1632,7 @@
   // ---------- UI Wiring ----------
 
   $('name').value = safeGet(localStorage, 'wp_name');
+  if (IS_MOBILE && $('streamQuality')) $('streamQuality').value = 'smooth';
   $('code').value = new URLSearchParams(location.search).get('room') || '';
   const lastRoom = safeGet(localStorage, 'wp_last_room');
   if (lastRoom && !$('code').value) {
