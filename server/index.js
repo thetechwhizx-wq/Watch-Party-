@@ -2,13 +2,16 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const https = require('https');
 const { WebSocketServer } = require('ws');
 
 const PORT = Number(process.env.PORT) || 3000;
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DATA_DIR = path.join(ROOT_DIR, 'data');
 const STORE_FILE = path.join(DATA_DIR, 'rooms.json');
+const FEEDBACK_FILE = path.join(DATA_DIR, 'feedback.jsonl');
 const PERSIST_ENABLED = process.env.DISABLE_PERSISTENCE !== '1';
+const APP_VERSION = '2.0.0';
 
 // Explicit allowlist of static files served by the HTTP server.
 const STATIC_FILES = new Map([
@@ -16,6 +19,9 @@ const STATIC_FILES = new Map([
   ['/index.html', { rel: 'web/index.html', type: 'text/html; charset=utf-8' }],
   ['/styles.css', { rel: 'web/styles.css', type: 'text/css; charset=utf-8' }],
   ['/app.js', { rel: 'web/app.js', type: 'text/javascript; charset=utf-8' }],
+  ['/qr.js', { rel: 'web/qr.js', type: 'text/javascript; charset=utf-8' }],
+  ['/demo.js', { rel: 'web/demo.js', type: 'text/javascript; charset=utf-8' }],
+  ['/lobby-bg.jpg', { rel: 'web/lobby-bg.jpg', type: 'image/jpeg', cache: 'public, max-age=86400' }],
   ['/manifest.json', { rel: 'web/manifest.json', type: 'application/manifest+json; charset=utf-8' }],
   ['/sw.js', { rel: 'web/sw.js', type: 'text/javascript; charset=utf-8', sw: true }],
   ['/icon.svg', { rel: 'web/icon.svg', type: 'image/svg+xml' }],
@@ -25,13 +31,77 @@ const STATIC_FILES = new Map([
 const SEC_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'strict-origin-when-cross-origin',
-  'X-Frame-Options': 'DENY'
+  'X-Frame-Options': 'DENY',
+  'Permissions-Policy': 'camera=(), geolocation=(), payment=()'
 };
+
+const VALID_THEMES = new Set(['obsidian', 'velvet', 'midnight', 'sepia']);
+const VALID_STATUSES = new Set(['none', 'eating', 'brb', 'headphones', 'hyped']);
+const VALID_SFX = new Set(['dun', 'rimshot', 'pop', 'cheer', 'clap', 'buzzer']);
+const VALID_BINGO_PACKS = new Set(['action', 'horror', 'romcom']);
 const PERSIST_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
 const rooms = new Map();
-const persistedRooms = new Map(); // code -> { queue, watchlist, polls, chatHistory, updatedAt }
+const persistedRooms = new Map();
+const oembedCache = new Map(); // url -> { data, at }
+const feedbackRate = new Map(); // ip -> { count, resetAt }
 let saveTimer = null;
+
+// Password hashing (scrypt with random salt; constant-time compare).
+function hashPassword(pwd) {
+  const s = String(pwd || '');
+  if (!s) return '';
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(s, salt, 32).toString('hex');
+  return `${salt}:${hash}`;
+}
+
+function verifyPassword(attempt, stored) {
+  if (!stored) return true;
+  if (!attempt) return false;
+  const parts = String(stored).split(':');
+  if (parts.length !== 2) return false;
+  try {
+    const expected = Buffer.from(parts[1], 'hex');
+    const actual = crypto.scryptSync(String(attempt), parts[0], 32);
+    return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+  } catch {
+    return false;
+  }
+}
+
+function makeEmptyStats() {
+  return {
+    startedAt: Date.now(),
+    messagesSent: 0,
+    reactionsSent: 0,
+    videosWatched: 0,
+    peakPeers: 1,
+    reactorCounts: {} // name -> count
+  };
+}
+
+function serializeRoomForStore(r) {
+  return {
+    title: r.title || '',
+    theme: VALID_THEMES.has(r.theme) ? r.theme : 'obsidian',
+    lockControls: !!r.lockControls,
+    autoPauseBuffer: !!r.autoPauseBuffer,
+    passwordHash: r.passwordHash || '',
+    queue: r.queue.slice(0, 30),
+    watchlist: r.watchlist.slice(0, 50),
+    bookmarks: r.bookmarks.slice(-40),
+    polls: r.polls.slice(-10),
+    predictions: r.predictions.slice(-10),
+    chatHistory: r.chatHistory.slice(-60),
+    pinnedMsg: r.pinnedMsg || null,
+    bingo: Array.isArray(r.bingo) && r.bingo.length === 9 ? r.bingo.map(Boolean) : Array(9).fill(false),
+    bingoPack: VALID_BINGO_PACKS.has(r.bingoPack) ? r.bingoPack : 'action',
+    nights: Number(r.nights) > 0 ? Number(r.nights) : 1,
+    stats: r.stats || makeEmptyStats(),
+    updatedAt: Date.now()
+  };
+}
 
 function loadStore() {
   if (!PERSIST_ENABLED) return;
@@ -55,27 +125,16 @@ function flushStore() {
   if (!PERSIST_ENABLED) return;
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
-    // Snapshot active rooms into persistedRooms map
     for (const [code, r] of rooms.entries()) {
-      persistedRooms.set(code, {
-        queue: r.queue.slice(0, 30),
-        watchlist: r.watchlist.slice(0, 50),
-        polls: r.polls.slice(-10),
-        chatHistory: r.chatHistory.slice(-50),
-        predictions: r.predictions.slice(-10),
-        nights: r.nights || 1,
-        updatedAt: Date.now()
-      });
+      persistedRooms.set(code, serializeRoomForStore(r));
     }
-    // Keep at most 100 most recent rooms within the 30-day TTL to bound disk usage
     const cutoff = Date.now() - PERSIST_TTL_MS;
     const entries = [...persistedRooms.entries()]
       .filter(([, v]) => !v.updatedAt || v.updatedAt >= cutoff)
       .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0))
-      .slice(0, 100);
-    const obj = Object.fromEntries(entries);
+      .slice(0, 120);
     const tmp = `${STORE_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(obj), 'utf8');
+    fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(entries)), 'utf8');
     fs.renameSync(tmp, STORE_FILE);
   } catch (err) {
     console.warn('Could not save rooms store:', err.message);
@@ -85,7 +144,7 @@ function flushStore() {
 function scheduleSave() {
   if (!PERSIST_ENABLED) return;
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(flushStore, 1500);
+  saveTimer = setTimeout(flushStore, 1200);
 }
 
 loadStore();
@@ -95,7 +154,7 @@ function safeId(bytes = 6) {
 }
 
 function clean(value, maxLength) {
-  return String(value ?? '').slice(0, maxLength);
+  return String(value ?? '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').slice(0, maxLength);
 }
 
 function escapeHtml(s) {
@@ -104,7 +163,19 @@ function escapeHtml(s) {
 
 function cleanUrl(value) {
   const s = clean(value, 2000).trim();
-  return /^https?:\/\//i.test(s) ? s : '';
+  if (!/^https?:\/\//i.test(s)) return '';
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    return u.toString();
+  } catch {
+    return '';
+  }
+}
+
+function cleanEmoji(value, fallback = '🍿') {
+  const s = clean(value, 16).trim();
+  return s || fallback;
 }
 
 function send(ws, message) {
@@ -124,6 +195,9 @@ function roomPeersSummary(room) {
     id: p.id,
     name: p.name,
     kind: p.kind,
+    avatar: p.avatar || '',
+    avatarColor: p.avatarColor || '',
+    status: p.status || 'none',
     isHost: p.id === room.hostId,
     ready: !!p.ready,
     inVoice: !!p.inVoice,
@@ -137,13 +211,35 @@ function roomPeersSummary(room) {
 function roomSettingsSummary(room) {
   return {
     hostId: room.hostId,
+    title: room.title || '',
+    theme: VALID_THEMES.has(room.theme) ? room.theme : 'obsidian',
     lockControls: !!room.lockControls,
     autoPauseBuffer: !!room.autoPauseBuffer,
-    hasPassword: !!room.password
+    hasPassword: !!room.passwordHash
+  };
+}
+
+function roomStatsSummary(room) {
+  const st = room.stats || makeEmptyStats();
+  let topReactor = '';
+  let topCount = 0;
+  for (const [n, c] of Object.entries(st.reactorCounts || {})) {
+    if (c > topCount) { topCount = c; topReactor = n; }
+  }
+  return {
+    startedAt: st.startedAt,
+    messagesSent: st.messagesSent || 0,
+    reactionsSent: st.reactionsSent || 0,
+    videosWatched: st.videosWatched || 0,
+    peakPeers: Math.max(st.peakPeers || 1, room.peers.size),
+    bookmarksCount: room.bookmarks.length,
+    topReactor: topReactor ? { name: topReactor, count: topCount } : null,
+    nights: room.nights || 1
   };
 }
 
 function broadcastPeers(room) {
+  if (room.stats) room.stats.peakPeers = Math.max(room.stats.peakPeers || 1, room.peers.size);
   broadcast(room, {
     t: 'peers',
     peers: roomPeersSummary(room),
@@ -156,26 +252,36 @@ function getOrCreateRoom(code) {
   let room = rooms.get(code);
   if (!room) {
     const saved = persistedRooms.get(code) || {};
+    const stats = saved.stats && typeof saved.stats === 'object'
+      ? { ...makeEmptyStats(), ...saved.stats, reactorCounts: saved.stats.reactorCounts && typeof saved.stats.reactorCounts === 'object' ? { ...saved.stats.reactorCounts } : {} }
+      : makeEmptyStats();
     room = {
       code,
+      title: clean(saved.title || '', 60),
+      theme: VALID_THEMES.has(saved.theme) ? saved.theme : 'obsidian',
       hostId: null,
-      password: '',
-      lockControls: false,
-      autoPauseBuffer: false,
+      passwordHash: typeof saved.passwordHash === 'string' ? saved.passwordHash : '',
+      lockControls: !!saved.lockControls,
+      autoPauseBuffer: !!saved.autoPauseBuffer,
       peers: new Map(),
       state: null,
       video: null,
       videoMeta: null,
       queue: Array.isArray(saved.queue) ? saved.queue.slice(0, 30) : [],
       watchlist: Array.isArray(saved.watchlist) ? saved.watchlist.slice(0, 50) : [],
+      bookmarks: Array.isArray(saved.bookmarks) ? saved.bookmarks.slice(-40) : [],
+      heatmap: [], // recent { t: sec, e: emoji, at: ms } (capped at 120)
       polls: Array.isArray(saved.polls) ? saved.polls.slice(-10) : [],
       predictions: Array.isArray(saved.predictions) ? saved.predictions.slice(-10) : [],
-      chatHistory: Array.isArray(saved.chatHistory) ? saved.chatHistory.slice(-50) : [],
-      bingo: Array(9).fill(false),
+      chatHistory: Array.isArray(saved.chatHistory) ? saved.chatHistory.slice(-60) : [],
+      pinnedMsg: saved.pinnedMsg && typeof saved.pinnedMsg === 'object' ? saved.pinnedMsg : null,
+      bingo: Array.isArray(saved.bingo) && saved.bingo.length === 9 ? saved.bingo.map(Boolean) : Array(9).fill(false),
+      bingoPack: VALID_BINGO_PACKS.has(saved.bingoPack) ? saved.bingoPack : 'action',
       nights: Number(saved.nights) > 0 ? Number(saved.nights) : 1,
       intermissionUntil: 0,
       subtitle: null,
       stream: null,
+      stats,
       seq: 0
     };
     rooms.set(code, room);
@@ -196,7 +302,8 @@ function assignNextHost(room) {
 function pushChat(room, msg) {
   if (!msg.system) {
     room.chatHistory.push(msg);
-    if (room.chatHistory.length > 50) room.chatHistory.shift();
+    if (room.chatHistory.length > 60) room.chatHistory.shift();
+    if (room.stats) room.stats.messagesSent = (room.stats.messagesSent || 0) + 1;
     scheduleSave();
   }
 }
@@ -219,15 +326,7 @@ function removePeerFromRoom(room, peerId, silent = false) {
       broadcast(room, { t: 'chat', name: '•', system: true, text: `${existing.name} left (${room.peers.size} connected)` });
     }
   } else {
-    persistedRooms.set(room.code, {
-      queue: room.queue.slice(0, 30),
-      watchlist: room.watchlist.slice(0, 50),
-      polls: room.polls.slice(-10),
-      predictions: room.predictions.slice(-10),
-      chatHistory: room.chatHistory.slice(-50),
-      nights: room.nights || 1,
-      updatedAt: Date.now()
-    });
+    persistedRooms.set(room.code, serializeRoomForStore(room));
     scheduleSave();
     rooms.delete(room.code);
   }
@@ -241,15 +340,141 @@ function loadRoomVideo(room, url, byName, fromId, meta = null) {
   }
   room.video = url;
   room.videoMeta = meta && typeof meta === 'object'
-    ? { title: clean(meta.title, 120), source: clean(meta.source, 24) }
+    ? {
+        title: clean(meta.title, 120),
+        source: clean(meta.source, 24),
+        thumb: cleanUrl(meta.thumb || ''),
+        author: clean(meta.author || '', 80)
+      }
     : null;
   room.state = null;
+  room.heatmap = [];
+  if (room.stats) room.stats.videosWatched = (room.stats.videosWatched || 0) + 1;
+  scheduleSave();
 
   broadcastPeers(room);
   broadcast(room, { t: 'video', url, from: fromId, by: byName, meta: room.videoMeta || undefined });
+  broadcast(room, { t: 'stats', stats: roomStatsSummary(room) });
 }
 
-const server = http.createServer((req, res) => {
+// SSRF-safe oEmbed metadata lookup strictly allowlisted to YouTube / Vimeo.
+function fetchJsonHttps(urlStr, timeoutMs = 3500) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(urlStr, { timeout: timeoutMs, headers: { 'User-Agent': 'WatchParty/2.0' } }, res => {
+      if (res.statusCode < 200 || res.statusCode >= 300) { res.resume(); return reject(new Error(`HTTP ${res.statusCode}`)); }
+      let raw = '';
+      res.on('data', chunk => {
+        raw += chunk;
+        if (raw.length > 65536) { req.destroy(); reject(new Error('Response too large')); }
+      });
+      res.on('end', () => {
+        try { resolve(JSON.parse(raw)); } catch (err) { reject(err); }
+      });
+    });
+    req.on('timeout', () => { req.destroy(); reject(new Error('Timeout')); });
+    req.on('error', reject);
+  });
+}
+
+async function resolveOembed(rawUrl) {
+  const safe = cleanUrl(rawUrl);
+  if (!safe) return null;
+  let parsed;
+  try { parsed = new URL(safe); } catch { return null; }
+  const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+  const cached = oembedCache.get(safe);
+  if (cached && Date.now() - cached.at < 3600000) return cached.data;
+
+  let endpoint = null;
+  let fallback = null;
+  if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'youtu.be') {
+    const ytMatch = safe.match(/(?:youtu\.be\/|[?&]v=|shorts\/|live\/|embed\/)([\w-]{11})/);
+    const vid = ytMatch ? ytMatch[1] : null;
+    if (!vid) return null;
+    const canonical = `https://www.youtube.com/watch?v=${vid}`;
+    endpoint = `https://www.youtube.com/oembed?url=${encodeURIComponent(canonical)}&format=json`;
+    fallback = { title: `YouTube (${vid})`, author: 'YouTube', thumb: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`, provider: 'YouTube' };
+  } else if (host === 'vimeo.com') {
+    endpoint = `https://vimeo.com/api/oembed.json?url=${encodeURIComponent(safe)}`;
+    fallback = { title: 'Vimeo video', author: 'Vimeo', thumb: '', provider: 'Vimeo' };
+  } else {
+    return null;
+  }
+
+  let data = fallback;
+  try {
+    const res = await fetchJsonHttps(endpoint);
+    if (res && typeof res === 'object') {
+      data = {
+        title: clean(res.title || fallback.title, 120),
+        author: clean(res.author_name || fallback.author, 80),
+        thumb: cleanUrl(res.thumbnail_url || fallback.thumb || ''),
+        provider: clean(res.provider_name || fallback.provider, 40)
+      };
+    }
+  } catch {
+    // Graceful fallback if offline or oEmbed temporarily unreachable.
+  }
+  if (oembedCache.size > 200) {
+    const oldest = oembedCache.keys().next().value;
+    oembedCache.delete(oldest);
+  }
+  oembedCache.set(safe, { data, at: Date.now() });
+  return data;
+}
+
+function readJsonBody(req, maxBytes = 8192) {
+  return new Promise((resolve, reject) => {
+    let raw = '';
+    req.on('data', chunk => {
+      raw += chunk;
+      if (raw.length > maxBytes) { req.destroy(); reject(new Error('Payload too large')); }
+    });
+    req.on('end', () => {
+      try { resolve(raw ? JSON.parse(raw) : {}); } catch { reject(new Error('Invalid JSON')); }
+    });
+    req.on('error', reject);
+  });
+}
+
+function getRoomPreview(code) {
+  const safeCode = clean(code, 48).trim();
+  if (!safeCode) return null;
+  const active = rooms.get(safeCode);
+  if (active) {
+    const videoTitle = active.stream?.title || active.videoMeta?.title || (active.video ? 'Shared video' : '');
+    return {
+      exists: true,
+      active: active.peers.size > 0,
+      room: safeCode,
+      title: active.title || '',
+      theme: active.theme || 'obsidian',
+      peers: active.peers.size,
+      videoTitle,
+      hasPassword: !!active.passwordHash,
+      lockControls: !!active.lockControls,
+      nights: active.nights || 1
+    };
+  }
+  const saved = persistedRooms.get(safeCode);
+  if (saved) {
+    return {
+      exists: true,
+      active: false,
+      room: safeCode,
+      title: saved.title || '',
+      theme: saved.theme || 'obsidian',
+      peers: 0,
+      videoTitle: '',
+      hasPassword: !!saved.passwordHash,
+      lockControls: !!saved.lockControls,
+      nights: saved.nights || 1
+    };
+  }
+  return { exists: false, active: false, room: safeCode, peers: 0, hasPassword: false };
+}
+
+const server = http.createServer(async (req, res) => {
   let reqUrl;
   try {
     reqUrl = new URL(req.url, 'http://localhost');
@@ -274,11 +499,68 @@ const server = http.createServer((req, res) => {
     return res.end(JSON.stringify({ iceServers }));
   }
 
+  if (pathname.startsWith('/api/room/') && req.method === 'GET') {
+    let code = '';
+    try { code = decodeURIComponent(pathname.slice('/api/room/'.length)); } catch { code = ''; }
+    const preview = getRoomPreview(code);
+    if (!preview) {
+      res.writeHead(400, { ...SEC_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'Invalid room code' }));
+    }
+    res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify(preview));
+  }
+
+  if (pathname === '/api/oembed' && req.method === 'GET') {
+    const targetUrl = reqUrl.searchParams.get('url') || '';
+    const data = await resolveOembed(targetUrl);
+    if (!data) {
+      res.writeHead(404, { ...SEC_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'Unsupported URL' }));
+    }
+    res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=3600' });
+    return res.end(JSON.stringify(data));
+  }
+
+  if (pathname === '/api/feedback' && req.method === 'POST') {
+    const ip = req.socket?.remoteAddress || 'unknown';
+    const now = Date.now();
+    const bucket = feedbackRate.get(ip) || { count: 0, resetAt: now + 60000 };
+    if (now > bucket.resetAt) { bucket.count = 0; bucket.resetAt = now + 60000; }
+    if (++bucket.count > 10) {
+      res.writeHead(429, { ...SEC_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'Too many submissions. Please wait a minute.' }));
+    }
+    feedbackRate.set(ip, bucket);
+    try {
+      const body = await readJsonBody(req, 4096);
+      const rating = Math.min(5, Math.max(1, Math.round(Number(body.rating) || 0)));
+      const message = clean(body.message || '', 800).trim();
+      const category = ['feature', 'bug', 'ux', 'other'].includes(body.category) ? body.category : 'other';
+      const room = clean(body.room || '', 48).trim();
+      const name = clean(body.name || 'Anonymous', 32).trim();
+      if (!message && !rating) {
+        res.writeHead(400, { ...SEC_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'Please include a rating or comment.' }));
+      }
+      if (PERSIST_ENABLED) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+        const line = JSON.stringify({ at: new Date().toISOString(), rating, category, room, name, message }) + '\n';
+        fs.appendFileSync(FEEDBACK_FILE, line, 'utf8');
+      }
+      res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ ok: true }));
+    } catch (err) {
+      res.writeHead(400, { ...SEC_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: err.message }));
+    }
+  }
+
   if (pathname === '/health') {
     let totalPeers = 0;
     for (const r of rooms.values()) totalPeers += r.peers.size;
     res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-    return res.end(JSON.stringify({ status: 'ok', service: 'watch-party-server', rooms: rooms.size, peers: totalPeers, time: Date.now() }));
+    return res.end(JSON.stringify({ status: 'ok', version: APP_VERSION, service: 'watch-party-server', rooms: rooms.size, peers: totalPeers, time: Date.now() }));
   }
 
   const entry = STATIC_FILES.get(pathname);
@@ -299,10 +581,18 @@ const server = http.createServer((req, res) => {
     if (roomParam) {
       try {
         let html = fs.readFileSync(filePath, 'utf8');
+        const preview = getRoomPreview(roomParam);
         const safeRoom = escapeHtml(roomParam);
+        const titleStr = preview?.title
+          ? `${escapeHtml(preview.title)} — Watch Party (${safeRoom})`
+          : `Watch Party — Room ${safeRoom}`;
+        const descStr = preview?.active
+          ? `${preview.peers} friend${preview.peers === 1 ? '' : 's'} watching${preview.videoTitle ? ` ${escapeHtml(preview.videoTitle)}` : ''} right now. Join in tight sync!`
+          : 'Watch movies, YouTube, and streams together in tight sync with voice chat.';
         html = html
-          .replace(/content="Watch Party"/g, () => `content="Watch Party — Room ${safeRoom}"`)
-          .replace(/<title>Watch Party<\/title>/, () => `<title>Watch Party — Room ${safeRoom}</title>`);
+          .replace(/content="Watch Party"/g, () => `content="${titleStr}"`)
+          .replace(/<title>Watch Party[^<]*<\/title>/, () => `<title>${titleStr}</title>`)
+          .replace(/property="og:description" content="[^"]*"/, () => `property="og:description" content="${descStr}"`);
         res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': entry.type, 'Cache-Control': 'no-cache' });
         return res.end(html);
       } catch {}
@@ -310,7 +600,7 @@ const server = http.createServer((req, res) => {
   }
 
   const extra = entry.sw ? { 'Service-Worker-Allowed': '/' } : {};
-  res.writeHead(200, { ...SEC_HEADERS, ...extra, 'Content-Type': entry.type, 'Cache-Control': 'no-cache' });
+  res.writeHead(200, { ...SEC_HEADERS, ...extra, 'Content-Type': entry.type, 'Cache-Control': entry.cache || 'no-cache' });
   fs.createReadStream(filePath).pipe(res);
 });
 
@@ -336,8 +626,11 @@ wss.on('connection', ws => {
   let peer = null;
   let closed = false;
 
-  const counts = { general: 0, chat: 0, signal: 0, ctl: 0 };
-  const resetTimer = setInterval(() => { counts.general = 0; counts.chat = 0; counts.signal = 0; counts.ctl = 0; }, 1000);
+  const counts = { general: 0, chat: 0, signal: 0, ctl: 0, sfx: 0, typing: 0, react: 0 };
+  const resetTimer = setInterval(() => {
+    counts.general = 0; counts.chat = 0; counts.signal = 0;
+    counts.ctl = 0; counts.sfx = 0; counts.typing = 0; counts.react = 0;
+  }, 1000);
 
   ws.on('message', raw => {
     let message;
@@ -360,16 +653,28 @@ wss.on('connection', ws => {
       const kind = ['web', 'extension', 'android'].includes(rawKind) ? rawKind : 'web';
       const clientId = clean(message.clientId, 48).trim();
       const attemptPwd = clean(message.password, 64);
+      const avatar = clean(message.avatar, 12).trim();
+      const avatarColor = /^#[0-9a-fA-F]{6}$|^hsl\(\d{1,3}\s+\d{1,3}%\s+\d{1,3}%\)$/.test(clean(message.avatarColor, 32))
+        ? clean(message.avatarColor, 32) : '';
 
       const targetRoom = getOrCreateRoom(code);
 
       let replacedExisting = false;
       let wasHost = false;
+      let prevState = null;
       if (clientId) {
         for (const [oldId, oldPeer] of [...targetRoom.peers.entries()]) {
           if (oldPeer.clientId === clientId && oldId !== peerId) {
             replacedExisting = true;
             if (targetRoom.hostId === oldId) wasHost = true;
+            prevState = {
+              ready: oldPeer.ready,
+              inVoice: oldPeer.inVoice,
+              muted: oldPeer.muted,
+              headphones: oldPeer.headphones,
+              fileDuration: oldPeer.fileDuration,
+              status: oldPeer.status
+            };
             if (targetRoom.stream && targetRoom.stream.hostId === oldId) {
               targetRoom.stream.hostId = peerId;
               targetRoom.stream.hostName = name;
@@ -381,15 +686,39 @@ wss.on('connection', ws => {
         }
       }
 
-      if (!replacedExisting && targetRoom.password && attemptPwd !== targetRoom.password) {
+      if (!replacedExisting && targetRoom.passwordHash && !verifyPassword(attemptPwd, targetRoom.passwordHash)) {
         send(ws, { t: 'join-error', message: 'Wrong room password. Ask the host for the password.' });
         return;
       }
 
       room = targetRoom;
-      peer = { id: peerId, clientId, ws, name, kind, replaced: false, ready: false, inVoice: false, muted: false, headphones: false, fileDuration: 0 };
+      peer = {
+        id: peerId,
+        clientId,
+        ws,
+        name,
+        kind,
+        avatar,
+        avatarColor,
+        status: prevState?.status || 'none',
+        replaced: false,
+        ready: prevState?.ready || false,
+        inVoice: false, // fresh socket must re-negotiate WebRTC voice
+        muted: false,
+        headphones: prevState?.headphones || false,
+        fileDuration: prevState?.fileDuration || 0
+      };
       room.peers.set(peerId, peer);
       if (!room.hostId || wasHost) room.hostId = peerId;
+      // Optional password set by room creator when joining a brand new room.
+      if (!replacedExisting && room.peers.size === 1 && !room.passwordHash && typeof message.initialPassword === 'string' && message.initialPassword.trim()) {
+        room.passwordHash = hashPassword(clean(message.initialPassword, 64));
+        scheduleSave();
+      }
+      if (!replacedExisting && room.peers.size === 1 && !room.title && typeof message.initialTitle === 'string' && message.initialTitle.trim()) {
+        room.title = clean(message.initialTitle, 60).trim();
+        scheduleSave();
+      }
 
       send(ws, {
         t: 'welcome',
@@ -399,12 +728,17 @@ wss.on('connection', ws => {
         settings: roomSettingsSummary(room),
         queue: room.queue,
         watchlist: room.watchlist,
+        bookmarks: room.bookmarks,
+        heatmap: room.heatmap.slice(-120),
         polls: room.polls,
         predictions: room.predictions,
         bingo: room.bingo,
+        bingoPack: room.bingoPack,
         nights: room.nights || 1,
+        pinnedMsg: room.pinnedMsg,
+        stats: roomStatsSummary(room),
         intermissionUntil: room.intermissionUntil > Date.now() ? room.intermissionUntil : 0,
-        chatHistory: room.chatHistory.slice(-25),
+        chatHistory: room.chatHistory.slice(-40),
         subtitle: room.subtitle ? { name: room.subtitle.name, by: room.subtitle.by, vtt: room.subtitle.vtt } : null,
         stream: room.stream,
         video: room.video,
@@ -424,7 +758,6 @@ wss.on('connection', ws => {
 
     if (!room || !peer) return;
 
-    // Unified general burst limit (keeps normal bursts working while blocking floods).
     const isHighRate = type === 'signal' || type === 'voice-signal' || type === 'xfer-signal' || type === 'ctl' || type === 'stream-status' || type === 'host-ctl' || type === 'stream-request';
     if (!isHighRate && ++counts.general > 80) return;
 
@@ -437,13 +770,55 @@ wss.on('connection', ws => {
       return;
     }
 
+    if (type === 'profile') {
+      if (typeof message.name === 'string' && message.name.trim()) {
+        peer.name = clean(message.name, 28).trim();
+        if (room.stream && room.stream.hostId === peerId) room.stream.hostName = peer.name;
+      }
+      if (typeof message.avatar === 'string') peer.avatar = clean(message.avatar, 12).trim();
+      if (typeof message.avatarColor === 'string' && /^#[0-9a-fA-F]{6}$|^hsl\(\d{1,3}\s+\d{1,3}%\s+\d{1,3}%\)$/.test(message.avatarColor)) {
+        peer.avatarColor = clean(message.avatarColor, 32);
+      }
+      if (typeof message.status === 'string' && VALID_STATUSES.has(message.status)) {
+        peer.status = message.status;
+      }
+      broadcastPeers(room);
+      return;
+    }
+
     if (type === 'room-settings') {
       if (room.hostId !== peerId) return;
       if (typeof message.lockControls === 'boolean') room.lockControls = message.lockControls;
       if (typeof message.autoPauseBuffer === 'boolean') room.autoPauseBuffer = message.autoPauseBuffer;
-      if (typeof message.password === 'string') room.password = clean(message.password, 64);
+      if (typeof message.password === 'string') {
+        const trimmed = clean(message.password, 64);
+        room.passwordHash = trimmed ? hashPassword(trimmed) : '';
+      }
+      if (typeof message.title === 'string') room.title = clean(message.title, 60).trim();
+      if (typeof message.theme === 'string' && VALID_THEMES.has(message.theme)) room.theme = message.theme;
+      scheduleSave();
       broadcastPeers(room);
-      send(ws, { t: 'chat', name: '•', system: true, text: 'Room settings updated.' });
+      broadcast(room, { t: 'chat', name: '•', system: true, text: `Room settings updated by ${peer.name}.` });
+      return;
+    }
+
+    if (type === 'room-meta') {
+      if (!canControl(room, peerId)) return;
+      if (typeof message.title === 'string') room.title = clean(message.title, 60).trim();
+      if (typeof message.theme === 'string' && VALID_THEMES.has(message.theme)) room.theme = message.theme;
+      scheduleSave();
+      broadcastPeers(room);
+      return;
+    }
+
+    if (type === 'transfer-host') {
+      if (room.hostId !== peerId) return;
+      const targetId = clean(message.targetId, 32);
+      const target = room.peers.get(targetId);
+      if (!target || targetId === peerId) return;
+      room.hostId = targetId;
+      broadcastPeers(room);
+      broadcast(room, { t: 'chat', name: '•', system: true, text: `${peer.name} made ${target.name} the host.` });
       return;
     }
 
@@ -463,8 +838,15 @@ wss.on('connection', ws => {
     if (type === 'chat-clear') {
       if (room.hostId !== peerId) return;
       room.chatHistory = [];
+      room.pinnedMsg = null;
       scheduleSave();
       broadcast(room, { t: 'chat-clear', byName: peer.name });
+      return;
+    }
+
+    if (type === 'typing') {
+      if (++counts.typing > 6) return;
+      broadcast(room, { t: 'typing', from: peerId, name: peer.name, active: !!message.active }, ws);
       return;
     }
 
@@ -472,10 +854,106 @@ wss.on('connection', ws => {
       if (++counts.chat > 15) return;
       const text = clean(message.text, 400).trim();
       if (!text) return;
-      const payload = { t: 'chat', from: peerId, name: peer.name, text, at: Date.now() };
+      const payload = {
+        t: 'chat',
+        id: safeId(5),
+        from: peerId,
+        clientId: peer.clientId || '',
+        name: peer.name,
+        avatar: peer.avatar || '',
+        avatarColor: peer.avatarColor || '',
+        text,
+        reactions: {},
+        at: Date.now()
+      };
       if (Number.isFinite(message.timestamp) && message.timestamp >= 0) payload.timestamp = Math.round(message.timestamp);
+      if (message.replyTo && typeof message.replyTo === 'object') {
+        const rid = clean(message.replyTo.id, 20);
+        const rname = clean(message.replyTo.name, 28);
+        const rtext = clean(message.replyTo.text, 100);
+        if (rid && rtext) payload.replyTo = { id: rid, name: rname, text: rtext };
+      }
       pushChat(room, payload);
       return broadcast(room, payload);
+    }
+
+    if (type === 'msg-react') {
+      if (++counts.react > 15) return;
+      const msgId = clean(message.id, 20);
+      const emoji = cleanEmoji(message.emoji, '');
+      if (!msgId || !emoji) return;
+      const target = room.chatHistory.find(m => m.id === msgId);
+      if (!target) return;
+      if (!target.reactions || typeof target.reactions !== 'object') target.reactions = {};
+      const list = Array.isArray(target.reactions[emoji]) ? target.reactions[emoji] : [];
+      const key = peer.clientId || peerId;
+      const idx = list.indexOf(key);
+      if (idx >= 0) list.splice(idx, 1);
+      else list.push(key);
+      if (list.length) target.reactions[emoji] = list;
+      else delete target.reactions[emoji];
+      scheduleSave();
+      broadcast(room, { t: 'msg-react', id: msgId, reactions: target.reactions });
+      return;
+    }
+
+    if (type === 'msg-pin') {
+      const msgId = clean(message.id, 20);
+      if (!msgId) {
+        if (room.hostId !== peerId) return;
+        room.pinnedMsg = null;
+        scheduleSave();
+        broadcast(room, { t: 'msg-pin', pin: null });
+        return;
+      }
+      const target = room.chatHistory.find(m => m.id === msgId);
+      if (!target) return;
+      room.pinnedMsg = { id: target.id, name: target.name, text: target.text, by: peer.name };
+      scheduleSave();
+      broadcast(room, { t: 'msg-pin', pin: room.pinnedMsg });
+      return;
+    }
+
+    // Timestamped emoji reaction bursts for floating overlay + timeline heatmap
+    if (type === 'reaction-burst') {
+      if (++counts.react > 15) return;
+      const emoji = cleanEmoji(message.emoji, '🔥');
+      const vidTime = Number.isFinite(message.time) && message.time >= 0 ? Math.round(message.time * 10) / 10 : null;
+      if (room.stats) {
+        room.stats.reactionsSent = (room.stats.reactionsSent || 0) + 1;
+        room.stats.reactorCounts = room.stats.reactorCounts || {};
+        room.stats.reactorCounts[peer.name] = (room.stats.reactorCounts[peer.name] || 0) + 1;
+      }
+      if (vidTime !== null) {
+        room.heatmap.push({ t: vidTime, e: emoji, at: Date.now() });
+        if (room.heatmap.length > 120) room.heatmap.shift();
+      }
+      broadcast(room, { t: 'reaction-burst', from: peerId, name: peer.name, emoji, time: vidTime });
+      return;
+    }
+
+    // Synced Scene Bookmarks / Moments
+    if (type === 'bookmark-add') {
+      const time = Number(message.time);
+      if (!Number.isFinite(time) || time < 0) return;
+      const note = clean(message.note, 80).trim() || 'Favorite moment';
+      const emoji = cleanEmoji(message.emoji, '🔖');
+      const bm = { id: safeId(4), time: Math.round(time), note, emoji, by: peer.name, at: Date.now() };
+      room.bookmarks.push(bm);
+      room.bookmarks.sort((a, b) => a.time - b.time);
+      if (room.bookmarks.length > 40) room.bookmarks.shift();
+      scheduleSave();
+      broadcast(room, { t: 'bookmarks', bookmarks: room.bookmarks });
+      broadcast(room, { t: 'chat', name: '•', system: true, text: `${peer.name} bookmarked "${note}"` });
+      return;
+    }
+
+    if (type === 'bookmark-remove') {
+      const id = clean(message.id, 16);
+      room.bookmarks = room.bookmarks.filter(b => b.id !== id);
+      scheduleSave();
+      broadcast(room, { t: 'bookmarks', bookmarks: room.bookmarks });
+      return;
     }
 
     // Quick "What to Watch?" Polls
@@ -484,7 +962,15 @@ wss.on('connection', ws => {
       const rawOpts = Array.isArray(message.options) ? message.options : [];
       const options = rawOpts.map(o => clean(o, 60).trim()).filter(Boolean).slice(0, 4);
       if (!question || options.length < 2) return;
-      const poll = { id: safeId(4), question, by: peer.name, options: options.map(label => ({ label, votes: [] })), createdAt: Date.now() };
+      const poll = {
+        id: safeId(4),
+        question,
+        by: peer.name,
+        byId: peerId,
+        closed: false,
+        options: options.map(label => ({ label, votes: [] })),
+        createdAt: Date.now()
+      };
       room.polls.push(poll);
       if (room.polls.length > 10) room.polls.shift();
       scheduleSave();
@@ -495,9 +981,19 @@ wss.on('connection', ws => {
     if (type === 'poll-vote') {
       const poll = room.polls.find(p => p.id === clean(message.pollId, 16));
       const idx = Number(message.optionIdx);
-      if (!poll || !Number.isInteger(idx) || idx < 0 || idx >= poll.options.length) return;
+      if (!poll || poll.closed || !Number.isInteger(idx) || idx < 0 || idx >= poll.options.length) return;
       for (const opt of poll.options) opt.votes = opt.votes.filter(v => v !== peerId);
       poll.options[idx].votes.push(peerId);
+      scheduleSave();
+      broadcast(room, { t: 'poll', poll });
+      return;
+    }
+
+    if (type === 'poll-close') {
+      const poll = room.polls.find(p => p.id === clean(message.pollId, 16));
+      if (!poll) return;
+      if (room.hostId !== peerId && poll.byId !== peerId) return;
+      poll.closed = true;
       scheduleSave();
       broadcast(room, { t: 'poll', poll });
       return;
@@ -509,7 +1005,14 @@ wss.on('connection', ws => {
       const url = cleanUrl(message.url);
       if (!title && !url) return;
       if (room.watchlist.length >= 50) return;
-      room.watchlist.push({ id: safeId(4), title: title || url, url, by: peer.name, watched: false });
+      room.watchlist.push({
+        id: safeId(4),
+        title: title || url,
+        url,
+        thumb: cleanUrl(message.thumb || ''),
+        by: peer.name,
+        watched: false
+      });
       scheduleSave();
       broadcast(room, { t: 'watchlist', watchlist: room.watchlist });
       return;
@@ -548,11 +1051,39 @@ wss.on('connection', ws => {
     if (type === 'queue-add') {
       const url = cleanUrl(message.url);
       if (!url || room.queue.length >= 30) return;
-      const title = clean(message.title, 100).trim() || url;
-      room.queue.push({ id: safeId(4), url, title, by: peer.name });
+      const title = clean(message.title, 120).trim() || url;
+      const thumb = cleanUrl(message.thumb || '');
+      const author = clean(message.author || '', 80);
+      room.queue.push({ id: safeId(4), url, title, thumb, author, by: peer.name });
       scheduleSave();
       broadcast(room, { t: 'queue', queue: room.queue });
       broadcast(room, { t: 'chat', name: '•', system: true, text: `${peer.name} queued "${title}"` });
+      return;
+    }
+
+    if (type === 'queue-move') {
+      if (!canControl(room, peerId)) return;
+      const id = clean(message.id, 16);
+      const dir = Number(message.dir);
+      const idx = room.queue.findIndex(q => q.id === id);
+      if (idx < 0 || (dir !== -1 && dir !== 1)) return;
+      const target = idx + dir;
+      if (target < 0 || target >= room.queue.length) return;
+      [room.queue[idx], room.queue[target]] = [room.queue[target], room.queue[idx]];
+      scheduleSave();
+      broadcast(room, { t: 'queue', queue: room.queue });
+      return;
+    }
+
+    if (type === 'queue-play') {
+      if (!canControl(room, peerId)) return;
+      const id = clean(message.id, 16);
+      const idx = room.queue.findIndex(q => q.id === id);
+      if (idx < 0) return;
+      const [item] = room.queue.splice(idx, 1);
+      scheduleSave();
+      broadcast(room, { t: 'queue', queue: room.queue });
+      loadRoomVideo(room, item.url, peer.name, peerId, { title: item.title, source: 'queue', thumb: item.thumb, author: item.author });
       return;
     }
 
@@ -570,7 +1101,15 @@ wss.on('connection', ws => {
       if (!next) return;
       scheduleSave();
       broadcast(room, { t: 'queue', queue: room.queue });
-      loadRoomVideo(room, next.url, peer.name, peerId, { title: next.title, source: 'queue' });
+      loadRoomVideo(room, next.url, peer.name, peerId, { title: next.title, source: 'queue', thumb: next.thumb, author: next.author });
+      return;
+    }
+
+    if (type === 'queue-clear') {
+      if (!canControl(room, peerId)) return;
+      room.queue = [];
+      scheduleSave();
+      broadcast(room, { t: 'queue', queue: room.queue });
       return;
     }
 
@@ -608,6 +1147,10 @@ wss.on('connection', ws => {
       return;
     }
 
+    if (type === 'stats-get') {
+      return send(ws, { t: 'stats', stats: roomStatsSummary(room) });
+    }
+
     // Fun feature: Intermission / Snack Break countdown
     if (type === 'intermission') {
       const minutes = Math.min(30, Math.max(0, Number(message.minutes) || 0));
@@ -616,10 +1159,11 @@ wss.on('connection', ws => {
       return;
     }
 
-    // Fun feature: Soundboard synthesized cue relay
+    // Fun feature: Soundboard synthesized cue relay (rate-limited)
     if (type === 'sfx') {
+      if (++counts.sfx > 3) return;
       const name = clean(message.name, 20);
-      if (!['dun', 'rimshot', 'pop', 'cheer'].includes(name)) return;
+      if (!VALID_SFX.has(name)) return;
       broadcast(room, { t: 'sfx', name, byName: peer.name });
       return;
     }
@@ -645,18 +1189,30 @@ wss.on('connection', ws => {
       return;
     }
 
-    // Fun feature: Synced 3x3 Movie Trope Bingo board
+    // Fun feature: Synced 3x3 Movie Trope Bingo board (with genre packs)
     if (type === 'bingo-toggle') {
       const idx = Number(message.idx);
       if (!Number.isInteger(idx) || idx < 0 || idx > 8) return;
       room.bingo[idx] = !room.bingo[idx];
-      broadcast(room, { t: 'bingo', bingo: room.bingo, byName: peer.name, idx });
+      scheduleSave();
+      broadcast(room, { t: 'bingo', bingo: room.bingo, bingoPack: room.bingoPack, byName: peer.name, idx });
+      return;
+    }
+
+    if (type === 'bingo-pack') {
+      const pack = clean(message.pack, 16);
+      if (!VALID_BINGO_PACKS.has(pack)) return;
+      room.bingoPack = pack;
+      room.bingo = Array(9).fill(false);
+      scheduleSave();
+      broadcast(room, { t: 'bingo', bingo: room.bingo, bingoPack: room.bingoPack, byName: peer.name, reset: true });
       return;
     }
 
     if (type === 'bingo-reset') {
       room.bingo = Array(9).fill(false);
-      broadcast(room, { t: 'bingo', bingo: room.bingo, byName: peer.name, reset: true });
+      scheduleSave();
+      broadcast(room, { t: 'bingo', bingo: room.bingo, bingoPack: room.bingoPack, byName: peer.name, reset: true });
       return;
     }
 
@@ -665,6 +1221,7 @@ wss.on('connection', ws => {
       room.nights = (room.nights || 1) + 1;
       scheduleSave();
       broadcast(room, { t: 'nights', nights: room.nights });
+      broadcast(room, { t: 'stats', stats: roomStatsSummary(room) });
       return;
     }
 
@@ -742,8 +1299,9 @@ wss.on('connection', ws => {
       const mode = message.mode === 'screen' ? 'screen' : 'file';
       const title = clean(message.title, 140).trim() || (mode === 'screen' ? 'Shared Screen' : 'Local Video');
       const duration = Number.isFinite(message.duration) && message.duration > 0 ? message.duration : 0;
-      room.video = null; room.videoMeta = null; room.state = null;
+      room.video = null; room.videoMeta = null; room.state = null; room.heatmap = [];
       room.stream = { hostId: peerId, hostName: peer.name, mode, title, duration, canSeek: mode === 'file', startedAt: Date.now() };
+      if (room.stats) room.stats.videosWatched = (room.stats.videosWatched || 0) + 1;
       broadcastPeers(room);
       broadcast(room, { t: 'stream-start', stream: room.stream });
       broadcast(room, { t: 'chat', name: '•', system: true, text: `${peer.name} started streaming "${title}"` });
@@ -816,7 +1374,7 @@ wss.on('connection', ws => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Watch Party server running on http://localhost:${PORT}`);
+  console.log(`Watch Party v${APP_VERSION} server running on http://localhost:${PORT}`);
 });
 server.on('error', err => console.error('HTTP server error:', err));
 

@@ -1,11 +1,11 @@
 {
   "name": "Watch Party",
   "short_name": "Watch Party",
-  "description": "Watch movies, YouTube, and streams together in tight sync.",
+  "description": "Watch movies, YouTube, and streams together in tight sync with voice chat, custom cinema controls, and party games.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0b0d12",
-  "theme_color": "#0b0d12",
+  "background_color": "#080a0e",
+  "theme_color": "#080a0e",
   "icons": [
     {
       "src": "/icon.svg",

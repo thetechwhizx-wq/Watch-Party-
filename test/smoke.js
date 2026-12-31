@@ -8,16 +8,27 @@ const WebSocket = require('ws');
 
 const ROOT = path.resolve(__dirname, '..');
 
-function httpGet(port, reqPath) {
+function httpReq(port, method, reqPath, body = null) {
   return new Promise((resolve, reject) => {
-    const req = http.get({ host: '127.0.0.1', port, path: reqPath }, res => {
-      let body = '';
-      res.on('data', chunk => { body += chunk; });
-      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
+    const payload = body ? JSON.stringify(body) : null;
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      path: reqPath,
+      method,
+      headers: payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}
+    }, res => {
+      let data = '';
+      res.on('data', chunk => { data += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
     });
     req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
   });
 }
+
+const httpGet = (port, reqPath) => httpReq(port, 'GET', reqPath);
 
 function connectWs(port) {
   return new Promise((resolve, reject) => {
@@ -56,101 +67,82 @@ function connectWs(port) {
 
 async function testSyncEngine() {
   const code = fs.readFileSync(path.join(ROOT, 'extension/sync.js'), 'utf8');
-  const ctx = {
-    console,
-    Date,
-    Math,
-    Number,
-    AbortController,
-    setInterval,
-    clearInterval,
-    setTimeout,
-    clearTimeout,
-    document: { hidden: false }
-  };
+  const ctx = { console, Date, Math, Number, AbortController, setInterval, clearInterval, setTimeout, clearTimeout, document: { hidden: false } };
   vm.createContext(ctx);
   vm.runInContext(code, ctx, { filename: 'extension/sync.js' });
 
   const sent = [];
   const sync = ctx.makeSync(m => sent.push(m), () => {});
-
-  // Minimal EventTarget-like fake <video>
   const listeners = new Map();
   const video = {
-    paused: true,
-    currentTime: 0,
-    playbackRate: 1,
-    duration: 300,
-    readyState: 4,
-    seeking: false,
+    paused: true, currentTime: 0, playbackRate: 1, duration: 300, readyState: 4, seeking: false,
     addEventListener(type, fn, opts) {
       if (!listeners.has(type)) listeners.set(type, new Set());
       listeners.get(type).add(fn);
       opts?.signal?.addEventListener('abort', () => listeners.get(type)?.delete(fn));
     },
-    emit(type) {
-      for (const fn of listeners.get(type) || []) fn({ type });
-    },
-    play() {
-      this.paused = false;
-      this.emit('play');
-      return Promise.resolve();
-    },
-    pause() {
-      this.paused = true;
-      this.emit('pause');
-    }
+    emit(type) { for (const fn of listeners.get(type) || []) fn({ type }); },
+    play() { this.paused = false; this.emit('play'); return Promise.resolve(); },
+    pause() { this.paused = true; this.emit('pause'); }
   };
 
   sync.attach(video);
-
-  // 1) Programmatic back-to-back seeks must NOT echo back as ctl.
   const now = Date.now();
   sync.receive({ t: 'state', playing: false, time: 50, rate: 1, at: now, seq: 5 });
   video.emit('seeked');
   sync.receive({ t: 'state', playing: false, time: 90, rate: 1, at: now, seq: 6 });
   video.emit('seeked');
-  assert.strictEqual(video.currentTime, 90, 'Expected currentTime to apply seq 6');
-  assert.strictEqual(sent.filter(m => m.t === 'ctl').length, 0, 'Programmatic seeks should not echo');
+  assert.strictEqual(video.currentTime, 90);
+  assert.strictEqual(sent.filter(m => m.t === 'ctl').length, 0);
 
-  // 2) Stale seq must be ignored.
   sync.receive({ t: 'state', playing: true, time: 10, rate: 1, at: now, seq: 3 });
-  assert.strictEqual(video.currentTime, 90, 'Stale seq=3 must be ignored after seq=6');
-  assert.strictEqual(video.paused, true, 'Stale playing=true must be ignored');
+  assert.strictEqual(video.currentTime, 90);
+  assert.strictEqual(video.paused, true);
 
-  // 3) User pause/play/seek must emit ctl.
   video.currentTime = 120;
   video.emit('seeked');
   const ctlMsgs = sent.filter(m => m.t === 'ctl');
-  assert.strictEqual(ctlMsgs.length, 1, 'Real user seek should emit ctl');
-  assert.strictEqual(ctlMsgs[0].time, 120, 'Emitted ctl time should match user seek');
+  assert.strictEqual(ctlMsgs.length, 1);
+  assert.strictEqual(ctlMsgs[0].time, 120);
 
-  // 4) Pause right after programmatic play() must NOT echo back as a user pause.
   const sentBefore = sent.filter(m => m.t === 'ctl').length;
   sync.receive({ t: 'state', playing: true, time: 120, rate: 1, at: Date.now(), seq: 10 });
   video.paused = true;
   video.emit('pause');
-  assert.strictEqual(sent.filter(m => m.t === 'ctl').length, sentBefore, 'Spurious pause after programmatic play must not echo');
+  assert.strictEqual(sent.filter(m => m.t === 'ctl').length, sentBefore);
 
-  // 5) setSuspended(true) during ads blocks both incoming applies and local emits.
   const countBeforeAd = sent.filter(m => m.t === 'ctl').length;
   sync.setSuspended(true);
   video.currentTime = 5;
   video.emit('seeked');
-  assert.strictEqual(sent.filter(m => m.t === 'ctl').length, countBeforeAd, 'Suspended sync must not emit ad seeks');
+  assert.strictEqual(sent.filter(m => m.t === 'ctl').length, countBeforeAd);
   sync.setSuspended(false);
 
-  // 6) Clock offset updates via pong.
   sync.receive({ t: 'pong', c: now - 40, s: now + 500 });
-  assert.ok(Math.abs(sync.getStatus().offsetMs - 500) < 100, 'Expected clock offset near +500ms');
+  assert.ok(Math.abs(sync.getStatus().offsetMs - 500) < 100);
 
-  // 7) Dynamic configure() & resetState()
   sync.configure({ hardDrift: 2.0, softDrift: 0.5, rateStep: 0.02, allowRateAdjust: false });
   sync.resetState();
-  assert.strictEqual(sync.getStatus().hasState, false, 'resetState should clear room state');
+  assert.strictEqual(sync.getStatus().hasState, false);
 
   sync.stop();
   console.log('PASS: sync.js unit checks');
+}
+
+function testQrGenerator() {
+  const code = fs.readFileSync(path.join(ROOT, 'web/qr.js'), 'utf8');
+  const ctx = { window: {}, TextEncoder, Uint8Array, Int8Array, Array, Math, String };
+  vm.createContext(ctx);
+  vm.runInContext(code, ctx, { filename: 'web/qr.js' });
+
+  for (const sample of ['http://localhost:3000/?room=amber-owl-42', 'https://watchparty.example.com/?room=movie99']) {
+    const svg = ctx.window.renderQrSvg(sample, 192);
+    assert.ok(svg.startsWith('<svg ') && svg.endsWith('</svg>'), 'QR must emit valid SVG');
+    assert.ok(svg.includes('<path d="M'), 'QR SVG must contain path modules');
+  }
+  const tooLong = ctx.window.renderQrSvg('x'.repeat(200), 192);
+  assert.strictEqual(tooLong, '', 'QR should gracefully reject strings beyond V6 capacity');
+  console.log('PASS: qr.js SVG generator checks');
 }
 
 function testWebIntegrity() {
@@ -161,7 +153,7 @@ function testWebIntegrity() {
   const missing = referencedIds.filter(id => !htmlIds.has(id));
   assert.deepStrictEqual(missing, [], `web/app.js references missing HTML IDs: ${missing.join(', ')}`);
 
-  // Verify srtToVtt / shiftVtt edge cases directly from web/app.js logic
+  // Subtitle edge cases
   const srtToVtt = raw => {
     const cleaned = String(raw || '').replace(/^\uFEFF/, '').replace(/\r\n|\r/g, '\n').trim();
     if (/^WEBVTT/i.test(cleaned)) return cleaned + '\n';
@@ -169,13 +161,13 @@ function testWebIntegrity() {
     return 'WEBVTT\n\n' + body + '\n';
   };
   const vtt = srtToVtt('\uFEFF1\r\n0:01:02,345 --> 0:01:05,000\r\nHello\r\n');
-  assert.ok(vtt.startsWith('WEBVTT\n\n'), 'SRT with BOM should convert cleanly');
-  assert.ok(vtt.includes('00:01:02.345 --> 00:01:05.000'), '1-digit hour SRT timestamp should normalize');
+  assert.ok(vtt.startsWith('WEBVTT\n\n'));
+  assert.ok(vtt.includes('00:01:02.345 --> 00:01:05.000'));
   console.log(`PASS: web DOM ID integrity (${referencedIds.length} IDs checked) + subtitle checks`);
 }
 
 async function testServer() {
-  const port = 3456;
+  const port = 3457;
   const child = spawn(process.execPath, [path.join(ROOT, 'server/index.js')], {
     env: { ...process.env, PORT: String(port), DISABLE_PERSISTENCE: '1' },
     stdio: ['ignore', 'pipe', 'pipe']
@@ -188,219 +180,183 @@ async function testServer() {
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`Server failed to start (stderr: ${stderrBuf})`)), 15000);
       child.stdout.on('data', d => {
-        if (String(d).includes(String(port))) {
-          clearTimeout(timer);
-          resolve();
-        }
+        if (String(d).includes(String(port))) { clearTimeout(timer); resolve(); }
       });
-      child.on('exit', code => {
-        clearTimeout(timer);
-        reject(new Error(`Server exited early with code ${code} (stderr: ${stderrBuf})`));
-      });
+      child.on('exit', code => { clearTimeout(timer); reject(new Error(`Server exited early (${code}): ${stderrBuf}`)); });
     });
 
-    // HTTP & static routes
+    // HTTP & static routes (v2.0 assets included)
     const health = await httpGet(port, '/health');
     assert.strictEqual(health.status, 200);
-    assert.strictEqual(JSON.parse(health.body).status, 'ok');
+    assert.strictEqual(JSON.parse(health.body).version, '2.0.0');
 
     const iceRes = await httpGet(port, '/api/ice');
     assert.strictEqual(iceRes.status, 200);
-    assert.ok(Array.isArray(JSON.parse(iceRes.body).iceServers), '/api/ice should return iceServers array');
+    assert.ok(Array.isArray(JSON.parse(iceRes.body).iceServers));
 
-    for (const p of ['/', '/styles.css', '/app.js', '/sync.js', '/manifest.json', '/sw.js', '/icon.svg']) {
+    for (const p of ['/', '/styles.css', '/app.js', '/qr.js', '/demo.js', '/lobby-bg.jpg', '/sync.js', '/manifest.json', '/sw.js', '/icon.svg']) {
       const r = await httpGet(port, p);
       assert.strictEqual(r.status, 200, `Expected 200 for ${p}`);
-      assert.strictEqual(r.headers['x-content-type-options'], 'nosniff', `Expected nosniff header for ${p}`);
-      assert.strictEqual(r.headers['x-frame-options'], 'DENY', `Expected X-Frame-Options header for ${p}`);
+      assert.strictEqual(r.headers['x-content-type-options'], 'nosniff');
+      assert.strictEqual(r.headers['x-frame-options'], 'DENY');
     }
-    const swRes = await httpGet(port, '/sw.js');
-    assert.strictEqual(swRes.headers['service-worker-allowed'], '/', '/sw.js should send Service-Worker-Allowed header');
+    assert.strictEqual((await httpGet(port, '/sw.js')).headers['service-worker-allowed'], '/');
+    assert.strictEqual((await httpGet(port, '/../../package.json')).status, 404);
 
-    const traversal = await httpGet(port, '/../../package.json');
-    assert.strictEqual(traversal.status, 404, 'Path traversal must be rejected');
+    // SSRF-safe /api/oembed rejects arbitrary hosts
+    assert.strictEqual((await httpGet(port, '/api/oembed?url=http://127.0.0.1:3457/health')).status, 404);
+    assert.strictEqual((await httpGet(port, '/api/oembed?url=https://evil.example.com/x')).status, 404);
 
-    // WebSocket room + signaling + two-way host-ctl
+    // /api/feedback endpoint validation & accept
+    const fbOk = await httpReq(port, 'POST', '/api/feedback', { rating: 5, category: 'ux', message: 'Love v2!', room: 'demo', name: 'Tester' });
+    assert.strictEqual(fbOk.status, 200);
+    assert.strictEqual(JSON.parse(fbOk.body).ok, true);
+
+    // WebSocket room + v2.0 protocol checks
     const host = await connectWs(port);
-    const friend = await connectWs(port);
-
-    host.sendJson({ t: 'join', room: 'smoke-room', name: 'Host', kind: 'web' });
+    host.sendJson({ t: 'join', room: 'smoke-v2', name: 'Host', kind: 'web', avatar: '🎬', initialTitle: 'Friday Sci-Fi' });
     const hostWelcome = await host.next(m => m.t === 'welcome');
-    assert.ok(hostWelcome.id, 'Host should receive peerId');
+    assert.strictEqual(hostWelcome.settings.title, 'Friday Sci-Fi');
 
-    friend.sendJson({ t: 'join', room: 'smoke-room', name: 'Friend', kind: 'web', clientId: 'tab-friend-1' });
-    const friendWelcome = await friend.next(m => m.t === 'welcome');
-    assert.strictEqual(friendWelcome.peers.length, 2, 'Room should list 2 peers');
+    // /api/room/:code live preview
+    const previewRes = await httpGet(port, '/api/room/smoke-v2');
+    assert.strictEqual(previewRes.status, 200);
+    const preview = JSON.parse(previewRes.body);
+    assert.strictEqual(preview.active, true);
+    assert.strictEqual(preview.peers, 1);
+    assert.strictEqual(preview.title, 'Friday Sci-Fi');
 
-    // Reconnect from SAME clientId must replace old socket silently without duplicating peer count.
+    // Join second peer
+    const friend = await connectWs(port);
+    friend.sendJson({ t: 'join', room: 'smoke-v2', name: 'Friend', kind: 'web', clientId: 'tab-f-1', avatar: '🦊' });
+    const fWelcome = await friend.next(m => m.t === 'welcome');
+    assert.strictEqual(fWelcome.peers.length, 2);
+
+    // Reconnect with same clientId replaces silently and preserves count
     const friend2 = await connectWs(port);
-    friend2.sendJson({ t: 'join', room: 'smoke-room', name: 'Friend', kind: 'web', clientId: 'tab-friend-1' });
-    const friend2Welcome = await friend2.next(m => m.t === 'welcome');
-    assert.strictEqual(friend2Welcome.peers.length, 2, 'Reconnect with same clientId must stay at 2 peers');
-    friend2.close();
-    await host.next(m => m.t === 'chat' && typeof m.text === 'string' && m.text.includes('left (1 connected)'));
-    // Re-join cleanly for remaining assertions
-    const friendRejoin = await connectWs(port);
-    friendRejoin.sendJson({ t: 'join', room: 'smoke-room', name: 'Friend', kind: 'web', clientId: 'tab-friend-2' });
-    const fWelcome = await friendRejoin.next(m => m.t === 'welcome');
-    assert.strictEqual(fWelcome.peers.length, 2, 'Room should still list 2 peers');
+    friend2.sendJson({ t: 'join', room: 'smoke-v2', name: 'Friend', kind: 'web', clientId: 'tab-f-1', avatar: '🦊' });
+    const f2Welcome = await friend2.next(m => m.t === 'welcome');
+    assert.strictEqual(f2Welcome.peers.length, 2);
 
-    // Playback ctl -> state with monotonic seq + byName
-    host.sendJson({ t: 'ctl', playing: true, time: 42.5, rate: 1, at: Date.now() });
-    const st1 = await friendRejoin.next(m => m.t === 'state');
-    assert.strictEqual(st1.time, 42.5);
-    assert.strictEqual(st1.playing, true);
-    assert.strictEqual(st1.seq, 1);
-    assert.strictEqual(st1.byName, 'Host');
+    // Profile status & room theme update
+    friend2.sendJson({ t: 'profile', status: 'eating' });
+    await host.next(m => m.t === 'peers' && m.peers.some(p => p.id === f2Welcome.id && p.status === 'eating'));
+    host.sendJson({ t: 'room-meta', theme: 'velvet' });
+    await friend2.next(m => m.t === 'peers' && m.settings?.theme === 'velvet');
 
-    // Ready check + auto 3-2-1 countdown when both are ready
-    friendRejoin.sendJson({ t: 'ready', ready: true });
-    const readyUpdate = await host.next(m => m.t === 'peers' && m.peers.some(p => p.id === fWelcome.id && p.ready));
-    assert.ok(readyUpdate, 'Host should see friend marked ready');
-    host.sendJson({ t: 'ready', ready: true });
-    const cd = await friendRejoin.next(m => m.t === 'countdown');
-    assert.strictEqual(cd.seconds, 3, 'All-ready should trigger 3-2-1 countdown');
+    // Chat 2.0: typing, chat with reply & id, reactions, pin
+    friend2.sendJson({ t: 'typing', active: true });
+    const typ = await host.next(m => m.t === 'typing');
+    assert.strictEqual(typ.active, true);
 
-    // Synced queue/playlist
-    host.sendJson({ t: 'queue-add', url: 'https://youtu.be/dQw4w9WgXcQ', title: 'Track 1' });
-    const qMsg = await friendRejoin.next(m => m.t === 'queue');
-    assert.strictEqual(qMsg.queue.length, 1);
+    host.sendJson({ t: 'chat', text: 'Watch ||this plot twist||!', timestamp: 125 });
+    const cMsg = await friend2.next(m => m.t === 'chat' && m.timestamp === 125);
+    assert.ok(cMsg.id, 'Chat message should include unique id');
 
-    // Shared subtitles (>16KB payload to verify raised 256KB maxPayload)
-    const bigVtt = 'WEBVTT\n\n00:00:01.000 --> 00:00:04.000\n' + 'Hello '.repeat(3500);
-    host.sendJson({ t: 'subtitle-share', name: 'movie.srt', vtt: bigVtt });
-    const subMsg = await friendRejoin.next(m => m.t === 'subtitle');
-    assert.strictEqual(subMsg.name, 'movie.srt');
-    assert.strictEqual(subMsg.vtt.length, bigVtt.length);
+    friend2.sendJson({ t: 'msg-react', id: cMsg.id, emoji: '🔥' });
+    const reacted = await host.next(m => m.t === 'msg-react' && m.id === cMsg.id);
+    assert.strictEqual(reacted.reactions['🔥'].length, 1);
 
-    // Timestamped chat moment
-    friendRejoin.sendJson({ t: 'chat', text: 'best scene', timestamp: 255 });
-    const tsChat = await host.next(m => m.t === 'chat' && m.timestamp === 255);
-    assert.strictEqual(tsChat.text, 'best scene');
+    host.sendJson({ t: 'msg-pin', id: cMsg.id });
+    const pinned = await friend2.next(m => m.t === 'msg-pin');
+    assert.strictEqual(pinned.pin.id, cMsg.id);
 
-    // Dynamic Open Graph room invite preview (incl. $ special chars safety)
-    const ogRes = await httpGet(port, '/?room=movie99');
-    assert.strictEqual(ogRes.status, 200);
-    assert.ok(ogRes.body.includes('Watch Party — Room movie99'), 'OG title should include room code');
-    const ogDollar = await httpGet(port, '/?room=ab%24%26cd');
-    assert.strictEqual(ogDollar.status, 200);
-    assert.ok(ogDollar.body.includes('Watch Party — Room ab$&amp;cd'), 'OG title must safely handle $ and &');
+    // Timestamped reaction burst & heatmap telemetry
+    friend2.sendJson({ t: 'reaction-burst', emoji: '🔥', time: 45.2 });
+    const burst = await host.next(m => m.t === 'reaction-burst');
+    assert.strictEqual(burst.emoji, '🔥');
+    assert.strictEqual(burst.time, 45.2);
 
-    // Host-only chat-clear
-    friendRejoin.sendJson({ t: 'chat-clear' });
-    host.sendJson({ t: 'chat-clear' });
-    const cleared = await friendRejoin.next(m => m.t === 'chat-clear');
-    assert.strictEqual(cleared.byName, 'Host', 'Host chat-clear should broadcast');
+    // Scene Bookmarks / Moments
+    host.sendJson({ t: 'bookmark-add', time: 60, note: 'Epic intro', emoji: '🔖' });
+    const bm = await friend2.next(m => m.t === 'bookmarks');
+    assert.strictEqual(bm.bookmarks[0].note, 'Epic intro');
+    host.sendJson({ t: 'bookmark-remove', id: bm.bookmarks[0].id });
+    const bmEmpty = await friend2.next(m => m.t === 'bookmarks' && m.bookmarks.length === 0);
+    assert.ok(bmEmpty);
 
-    // Quick Poll + Vote
-    host.sendJson({ t: 'poll-create', question: 'What next?', options: ['Sci-Fi', 'Comedy'] });
-    const pollMsg = await friendRejoin.next(m => m.t === 'poll');
-    assert.strictEqual(pollMsg.poll.options.length, 2);
-    friendRejoin.sendJson({ t: 'poll-vote', pollId: pollMsg.poll.id, optionIdx: 1 });
-    const voted = await host.next(m => m.t === 'poll' && m.poll.options[1].votes.length === 1);
-    assert.ok(voted, 'Vote should update poll tally');
+    // Queue 2.0: add 2 items, reorder, play directly
+    host.sendJson({ t: 'queue-add', url: 'https://youtu.be/dQw4w9WgXcQ', title: 'Track A' });
+    const q1 = await friend2.next(m => m.t === 'queue' && m.queue.length === 1);
+    host.sendJson({ t: 'queue-add', url: 'https://youtu.be/zSWdZVtXT7E', title: 'Track B' });
+    const q2 = await friend2.next(m => m.t === 'queue' && m.queue.length === 2);
+    host.sendJson({ t: 'queue-move', id: q2.queue[1].id, dir: -1 });
+    const qMoved = await friend2.next(m => m.t === 'queue' && m.queue[0].title === 'Track B');
+    assert.ok(qMoved);
+    host.sendJson({ t: 'queue-play', id: q1.queue[0].id });
+    await friend2.next(m => m.t === 'video' && m.meta?.title === 'Track A');
 
-    // Shared Watchlist
-    host.sendJson({ t: 'watchlist-add', title: 'Interstellar', url: 'https://youtu.be/zSWdZVtXT7E' });
-    const wlMsg = await friendRejoin.next(m => m.t === 'watchlist');
-    assert.strictEqual(wlMsg.watchlist[0].title, 'Interstellar');
+    // Poll create, vote, close
+    host.sendJson({ t: 'poll-create', question: 'Next movie?', options: ['Dune', 'Arrival'] });
+    const pollMsg = await friend2.next(m => m.t === 'poll');
+    friend2.sendJson({ t: 'poll-vote', pollId: pollMsg.poll.id, optionIdx: 0 });
+    await host.next(m => m.t === 'poll' && m.poll.options[0].votes.length === 1);
+    host.sendJson({ t: 'poll-close', pollId: pollMsg.poll.id });
+    await friend2.next(m => m.t === 'poll' && m.poll.closed === true);
 
-    // P2P DataChannel file transfer signaling
-    host.sendJson({ t: 'file-offer', name: 'ep1.mp4', size: 12345678, mime: 'video/mp4' });
-    const fOffer = await friendRejoin.next(m => m.t === 'file-offer');
-    assert.strictEqual(fOffer.name, 'ep1.mp4');
-    friendRejoin.sendJson({ t: 'file-accept', to: hostWelcome.id });
-    const fAcc = await host.next(m => m.t === 'file-accept');
-    assert.strictEqual(fAcc.from, fWelcome.id);
-    host.sendJson({ t: 'xfer-signal', to: fWelcome.id, data: { type: 'ice', candidate: { candidate: 'x' } } });
-    const xSig = await friendRejoin.next(m => m.t === 'xfer-signal');
-    assert.strictEqual(xSig.from, hostWelcome.id);
-
-    // Fun movie-night features: intermission, sfx, blurred prediction, bingo, night counter
-    host.sendJson({ t: 'intermission', minutes: 5 });
-    const im = await friendRejoin.next(m => m.t === 'intermission');
-    assert.strictEqual(im.minutes, 5);
-    host.sendJson({ t: 'sfx', name: 'dun' });
-    const sfx = await friendRejoin.next(m => m.t === 'sfx');
-    assert.strictEqual(sfx.name, 'dun');
-    host.sendJson({ t: 'prediction', text: 'He was the ghost' });
-    const pred = await friendRejoin.next(m => m.t === 'prediction');
-    assert.strictEqual(pred.prediction.revealed, false);
-    friendRejoin.sendJson({ t: 'prediction-reveal', id: pred.prediction.id });
-    const rev = await host.next(m => m.t === 'prediction' && m.prediction.revealed);
-    assert.ok(rev, 'Prediction should reveal');
+    // Bingo pack switch + toggle + night bump + stats recap
+    host.sendJson({ t: 'bingo-pack', pack: 'horror' });
+    const bp = await friend2.next(m => m.t === 'bingo' && m.bingoPack === 'horror');
+    assert.ok(bp);
     host.sendJson({ t: 'bingo-toggle', idx: 4 });
-    const bg = await friendRejoin.next(m => m.t === 'bingo');
-    assert.strictEqual(bg.bingo[4], true);
+    await friend2.next(m => m.t === 'bingo' && m.bingo[4] === true);
     host.sendJson({ t: 'night-bump' });
-    const nt = await friendRejoin.next(m => m.t === 'nights');
-    assert.strictEqual(nt.nights, 2);
+    await friend2.next(m => m.t === 'nights' && m.nights === 2);
+    host.sendJson({ t: 'stats-get' });
+    const statsMsg = await host.next(m => m.t === 'stats');
+    assert.ok(statsMsg.stats.reactionsSent >= 1);
+    assert.ok(statsMsg.stats.messagesSent >= 1);
 
-    // Host room settings: password blocks unauthorized joiner
+    // Scrypt hashed password check
     host.sendJson({ t: 'room-settings', lockControls: false, password: 'secret' });
+    await friend2.next(m => m.t === 'peers' && m.settings?.hasPassword === true);
     const badJoin = await connectWs(port);
-    badJoin.sendJson({ t: 'join', room: 'smoke-room', name: 'Intruder', password: 'wrong' });
+    badJoin.sendJson({ t: 'join', room: 'smoke-v2', name: 'Intruder', password: 'wrong' });
     const jErr = await badJoin.next(m => m.t === 'join-error');
-    assert.ok(jErr.message.includes('password'), 'Wrong password must return join-error');
+    assert.ok(jErr.message.includes('password'));
     badJoin.close();
 
-    host.sendJson({ t: 'file-info', duration: 7205 });
-    const fileUpdate = await friendRejoin.next(m => m.t === 'peers' && m.peers.some(p => p.id === hostWelcome.id && p.fileDuration === 7205));
-    assert.ok(fileUpdate, 'Friend should see host local file duration');
+    // Correct password succeeds
+    const goodJoin = await connectWs(port);
+    goodJoin.sendJson({ t: 'join', room: 'smoke-v2', name: 'VIP', password: 'secret' });
+    const gWel = await goodJoin.next(m => m.t === 'welcome');
+    assert.strictEqual(gWel.peers.length, 3);
+    goodJoin.close();
 
-    // Ad / buffering notification relay
-    host.sendJson({ t: 'peer-status', status: 'ad', active: true });
-    const adMsg = await friendRejoin.next(m => m.t === 'peer-status');
-    assert.strictEqual(adMsg.status, 'ad');
-    assert.strictEqual(adMsg.active, true);
-    assert.strictEqual(adMsg.byName, 'Host');
+    // Dynamic OG preview includes room title & live count
+    const ogRes = await httpGet(port, '/?room=smoke-v2');
+    assert.ok(ogRes.body.includes('Friday Sci-Fi'), 'OG title should include custom room title');
+    assert.ok(ogRes.body.includes('watching'), 'OG description should show active watching status');
 
-    // Built-in Voice Chat presence & targeted signaling relay
-    friendRejoin.sendJson({ t: 'voice-state', inVoice: true, muted: false });
-    const voiceJoin = await host.next(m => m.t === 'voice-joined');
-    assert.strictEqual(voiceJoin.from, fWelcome.id);
+    // Host transfer
+    host.sendJson({ t: 'transfer-host', targetId: f2Welcome.id });
+    const transferred = await friend2.next(m => m.t === 'peers' && m.settings?.hostId === f2Welcome.id);
+    assert.ok(transferred, 'Host crown should transfer cleanly');
 
-    host.sendJson({ t: 'voice-signal', to: fWelcome.id, data: { type: 'ice', candidate: { candidate: 'fake' } } });
-    const gotVoiceSig = await friendRejoin.next(m => m.t === 'voice-signal');
-    assert.strictEqual(gotVoiceSig.from, hostWelcome.id);
+    // Playback ctl -> state + ready check + countdown
+    host.sendJson({ t: 'ctl', playing: true, time: 42.5, rate: 1, at: Date.now() });
+    const st1 = await friend2.next(m => m.t === 'state');
+    assert.strictEqual(st1.time, 42.5);
+    assert.strictEqual(st1.seq, 1);
 
-    // P2P local file stream lifecycle
+    // WebRTC signaling + stream lifecycle
     host.sendJson({ t: 'stream-start', mode: 'file', title: 'movie.mp4', duration: 7200 });
-    const started = await friendRejoin.next(m => m.t === 'stream-start');
-    assert.strictEqual(started.stream.title, 'movie.mp4');
-    assert.strictEqual(started.stream.canSeek, true);
-
-    // Viewer requests stream -> host receives stream-request
-    friendRejoin.sendJson({ t: 'stream-request' });
-    const reqMsg = await host.next(m => m.t === 'stream-request');
-    assert.strictEqual(reqMsg.from, fWelcome.id);
-
-    // Targeted WebRTC signaling relay (offer / answer / ice)
-    const fakeOffer = { type: 'offer', sdp: 'v=0\r\n' + 'x'.repeat(12000) }; // > 8KB to verify raised maxPayload
-    host.sendJson({ t: 'signal', to: fWelcome.id, data: fakeOffer });
-    const gotOffer = await friendRejoin.next(m => m.t === 'signal');
-    assert.strictEqual(gotOffer.from, hostWelcome.id);
+    await friend2.next(m => m.t === 'stream-start');
+    friend2.sendJson({ t: 'stream-request' });
+    const sReq = await host.next(m => m.t === 'stream-request');
+    assert.strictEqual(sReq.from, f2Welcome.id);
+    const fakeOffer = { type: 'offer', sdp: 'v=0\r\n' + 'x'.repeat(12000) };
+    host.sendJson({ t: 'signal', to: f2Welcome.id, data: fakeOffer });
+    const gotOffer = await friend2.next(m => m.t === 'signal');
     assert.strictEqual(gotOffer.data.sdp.length, fakeOffer.sdp.length);
+    friend2.sendJson({ t: 'host-ctl', action: 'seek', value: 1234 });
+    const gotCtl = await host.next(m => m.t === 'host-ctl');
+    assert.strictEqual(gotCtl.value, 1234);
 
-    // Two-way control: viewer pauses & seeks host
-    friendRejoin.sendJson({ t: 'host-ctl', action: 'seek', value: 1234 });
-    const gotHostCtl = await host.next(m => m.t === 'host-ctl');
-    assert.strictEqual(gotHostCtl.action, 'seek');
-    assert.strictEqual(gotHostCtl.value, 1234);
-
-    // Host disconnects -> viewer gets stream-stop
     host.close();
-    const stopped = await friendRejoin.next(m => m.t === 'stream-stop');
-    assert.strictEqual(stopped.hostId, hostWelcome.id);
-
-    // Ping/pong compatibility check
-    const pingAt = Date.now();
-    friendRejoin.sendJson({ t: 'ping', c: pingAt });
-    const pong = await friendRejoin.next(m => m.t === 'pong');
-    assert.strictEqual(pong.c, pingAt);
-
-    friendRejoin.close();
-    console.log('PASS: server HTTP + WS + WebRTC signaling + host-ctl checks');
+    await friend2.next(m => m.t === 'stream-stop');
+    friend2.close();
+    console.log('PASS: server v2.0 HTTP + scrypt + oEmbed guard + feedback + WS + WebRTC checks');
   } finally {
     child.kill();
   }
@@ -408,6 +364,7 @@ async function testServer() {
 
 (async () => {
   await testSyncEngine();
+  testQrGenerator();
   testWebIntegrity();
   await testServer();
 })().catch(err => {

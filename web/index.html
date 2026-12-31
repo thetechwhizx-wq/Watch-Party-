@@ -1,9 +1,10 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="obsidian">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <meta name="theme-color" content="#0b0d12">
+  <meta name="theme-color" content="#080a0e">
+  <meta name="description" content="Watch movies, YouTube, and streams together in tight sync with studio voice chat, custom cinema controls, scene bookmarks, and party games.">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta property="og:title" content="Watch Party">
@@ -13,176 +14,380 @@
   <meta name="twitter:card" content="summary">
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <title>Watch Party</title>
   <link rel="stylesheet" href="/styles.css">
   <style id="subStyleTag"></style>
 </head>
 <body>
+  <!-- ==================== LOBBY ==================== -->
   <main id="lobby">
-    <div class="lobby-card">
-      <div class="brand"><span class="brand-mark">▶</span>Watch Party</div>
-      <p class="lobby-sub">Pick a room, tap what you're watching, enjoy together.</p>
+    <div class="lobby-backdrop" aria-hidden="true"></div>
+    <div class="lobby-vignette" aria-hidden="true"></div>
 
-      <div class="field">
-        <label for="name">Your name</label>
-        <input id="name" placeholder="e.g. Alex" autocomplete="nickname" maxlength="28">
+    <header class="lobby-nav">
+      <div class="brand">
+        <span class="brand-mark">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M7 5l12 7-12 7V5z"/></svg>
+        </span>
+        <span>Watch Party</span>
+        <span class="version-tag">2.0</span>
       </div>
-
-      <div class="field">
-        <label for="code">Room code</label>
-        <input id="code" placeholder="Enter friend's code" autocapitalize="off" maxlength="48">
+      <div class="lobby-nav-actions">
+        <button id="lobbyDemoBtn" class="small ghost" type="button">Try Demo Reel</button>
+        <button id="lobbyFeedbackBtn" class="small ghost" type="button">Feedback</button>
       </div>
+    </header>
 
-      <div class="field">
-        <label for="roomPwd">Password (optional)</label>
-        <div class="pwd-row">
-          <input id="roomPwd" type="password" placeholder="Only if room is locked" maxlength="64" autocomplete="off">
-          <button id="togglePwdBtn" class="small ghost" type="button" aria-label="Show password">Show</button>
+    <div class="lobby-grid">
+      <section class="lobby-hero">
+        <h1>Movie night,<br>perfectly in sync.</h1>
+        <p class="lobby-lead">
+          Stream local 4K files, YouTube, or any browser tab together with studio-tuned audio, voice chat, and zero accounts required.
+        </p>
+
+        <div class="feature-strip">
+          <div class="feature-item">
+            <strong>Zero-buffer local sync</strong>
+            <span>Match files or send lossless P2P copies</span>
+          </div>
+          <div class="feature-item">
+            <strong>Built-in voice studio</strong>
+            <span>Noise gate, movie ducking, EQ &amp; FX</span>
+          </div>
+          <div class="feature-item">
+            <strong>Made for real rooms</strong>
+            <span>QR invites, bookmarks, bingo &amp; recap</span>
+          </div>
         </div>
-      </div>
 
-      <div class="lobby-actions">
-        <button id="createBtn" class="primary">Create Room</button>
-        <button id="join">Join Room</button>
-      </div>
+        <div id="lobbyPreview" class="lobby-preview" hidden>
+          <div class="lobby-preview-head">
+            <span class="status-pill ok"><span class="dot"></span><span id="previewStatus">Room live</span></span>
+            <span id="previewLock" class="preview-lock" hidden>Locked</span>
+          </div>
+          <div id="previewTitle" class="preview-title">Room</div>
+          <div id="previewMeta" class="preview-meta"></div>
+        </div>
+      </section>
 
-      <button id="rejoinBtn" class="recent-chip" hidden>
-        <span id="rejoinLabel">Rejoin last room</span>
-        <span>→</span>
-      </button>
-      <p id="lobbyError" class="hint warn" hidden></p>
+      <section class="lobby-card" aria-label="Create or join a screening room">
+        <div class="lobby-card-head">
+          <h2>Enter screening room</h2>
+          <p>Create a new room or paste a friend's code to jump in.</p>
+        </div>
+
+        <div class="field">
+          <label for="name">Your display name &amp; avatar</label>
+          <div class="identity-row">
+            <div class="popover-anchor">
+              <button id="avatarPickBtn" class="avatar-picker-btn" type="button" title="Choose avatar emoji" aria-label="Choose avatar emoji" aria-expanded="false" aria-controls="avatarPopover">🍿</button>
+              <div id="avatarPopover" class="popover-card avatar-popover" hidden>
+                <div class="avatar-grid" id="avatarGrid"></div>
+              </div>
+            </div>
+            <input id="name" type="text" placeholder="e.g. Alex" autocomplete="nickname" maxlength="28">
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="code">Room code</label>
+          <div class="input-with-action">
+            <input id="code" type="text" placeholder="Leave blank for a random room" autocapitalize="off" autocomplete="off" maxlength="48">
+            <button id="genCodeBtn" class="inline-action" type="button" title="Generate memorable room code" aria-label="Generate room code">↻ New</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="roomPwd">Room password (optional)</label>
+          <div class="input-with-action">
+            <input id="roomPwd" type="password" placeholder="Set for new room or enter to unlock" maxlength="64" autocomplete="off">
+            <button id="togglePwdBtn" class="inline-action" type="button" aria-label="Show password">Show</button>
+          </div>
+        </div>
+
+        <div class="lobby-actions">
+          <button id="createBtn" class="primary" type="button">Create Room</button>
+          <button id="join" type="button">Join Room</button>
+        </div>
+
+        <button id="rejoinBtn" class="recent-chip" type="button" hidden>
+          <span id="rejoinLabel">Rejoin last room</span>
+          <span aria-hidden="true">→</span>
+        </button>
+
+        <div class="lobby-foot-row">
+          <button id="quickDemoJoinBtn" class="text-link-btn" type="button">Just exploring? Open a room with the built-in Demo Reel →</button>
+        </div>
+        <p id="lobbyError" class="hint warn" hidden></p>
+      </section>
     </div>
   </main>
 
+  <!-- ==================== ROOM SHELL (100dvh) ==================== -->
   <main id="room" hidden>
     <header class="topbar">
       <div class="topbar-left">
-        <div class="brand" style="font-size:16px"><span class="brand-mark sm">▶</span>Watch Party</div>
-        <button id="roomBadge" class="room-badge" title="Copy invite link">Room <code id="roomCode">—</code></button>
-        <span id="connPill" class="status-pill warn"><span class="dot"></span><span id="connText">Connecting…</span></span>
+        <button id="brandHomeBtn" class="brand-btn" type="button" title="Watch Party home">
+          <span class="brand-mark sm">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M7 5l12 7-12 7V5z"/></svg>
+          </span>
+        </button>
+
+        <button id="roomBadge" class="room-badge" type="button" title="Invite friends &amp; QR code">
+          <span id="roomTitleText" class="room-title-text">Room</span>
+          <code id="roomCode">—</code>
+          <span id="roomLockIcon" class="lock-badge" hidden aria-label="Password protected">🔒</span>
+        </button>
+
+        <div class="popover-anchor">
+          <button id="connPill" class="status-pill warn" type="button" aria-expanded="false" aria-controls="syncPopover" title="Connection &amp; sync health">
+            <span class="dot"></span>
+            <span id="connText">Connecting</span>
+          </button>
+          <div id="syncPopover" class="popover-card" hidden>
+            <div class="popover-title">Sync &amp; Connection</div>
+            <div class="diag-kv"><span>Status</span><strong id="popConn">—</strong></div>
+            <div class="diag-kv"><span>Latency (RTT)</span><strong id="popRtt">—</strong></div>
+            <div class="diag-kv"><span>Clock offset</span><strong id="popOffset">—</strong></div>
+            <div class="diag-kv"><span>Sync drift</span><strong id="popDrift">—</strong></div>
+            <div class="diag-kv"><span>Mode</span><strong id="popMode">idle</strong></div>
+            <button id="popResyncBtn" class="small ghost" type="button" style="width:100%;margin-top:4px">Force re-sync</button>
+          </div>
+        </div>
+
         <span id="syncPill" class="status-pill" hidden><span class="dot"></span><span id="syncText">—</span></span>
       </div>
+
       <div class="topbar-right">
-        <button id="readyBtn" class="small ghost" aria-pressed="false">Ready?</button>
-        <button id="funBtn" class="small ghost" aria-expanded="false" aria-controls="funDrawer">Fun ▾</button>
-        <button id="lightsBtn" class="small ghost" title="Dim surrounding UI" aria-label="Toggle lights off mode" aria-pressed="false">💡</button>
-        <button id="hostBtn" class="small ghost" hidden aria-expanded="false" aria-controls="hostDrawer">Host</button>
-        <button id="theaterBtn" class="small ghost" aria-pressed="false">Theater</button>
-        <button id="invite" class="small primary">Invite</button>
-        <button id="leave" class="small ghost">Leave</button>
+        <button id="readyBtn" class="small ghost" type="button" aria-pressed="false" title="Start 3-2-1 countdown when everyone is ready">Ready</button>
+        <button id="lightsBtn" class="small ghost" type="button" title="Dim surrounding UI (Lights off)" aria-label="Toggle lights off mode" aria-pressed="false">Lights</button>
+        <button id="theaterBtn" class="small ghost" type="button" aria-pressed="false" title="Wide cinema layout">Theater</button>
+        <button id="invite" class="small primary" type="button">Invite</button>
+        <div class="popover-anchor">
+          <button id="moreMenuBtn" class="small ghost icon-btn" type="button" aria-expanded="false" aria-controls="moreMenu" aria-label="More room options" title="More options">⋯</button>
+          <div id="moreMenu" class="popover-card menu-list" hidden>
+            <button id="menuAudioBtn" class="menu-item" type="button">Audio &amp; Voice Studio</button>
+            <button id="menuRecapBtn" class="menu-item" type="button">Night Recap Card</button>
+            <button id="menuShortcutsBtn" class="menu-item" type="button">Keyboard Shortcuts <kbd>?</kbd></button>
+            <button id="menuFeedbackBtn" class="menu-item" type="button">Send Feedback</button>
+            <div class="menu-sep"></div>
+            <button id="leave" class="menu-item danger-text" type="button">Leave Room</button>
+          </div>
+        </div>
       </div>
     </header>
 
     <div class="workspace">
+      <!-- LEFT: PINNED CINEMA STAGE + CONTROLS -->
       <section class="stage-col">
-        <div id="wakeBanner" class="wake-banner" hidden>Waking server… free tier takes ~20–30s on first visit.</div>
-        <!-- Host Settings Drawer -->
-        <div id="hostDrawer" class="panel" hidden>
-          <div class="panel-head">
-            <strong style="font-size:13px">Host Room Controls</strong>
-            <button id="closeHostDrawer" class="small ghost">Close</button>
-          </div>
-          <label class="toggle"><input type="checkbox" id="lockControls"> Only host can pause/skip/change video</label>
-          <label class="toggle"><input type="checkbox" id="autoPauseBuffer"> Auto-pause when a friend buffers</label>
-          <div class="row">
-            <div class="pwd-row" style="flex:1">
-              <input id="setRoomPwd" type="password" placeholder="Room password (blank = open)" maxlength="64" autocomplete="new-password">
-              <button id="toggleHostPwdBtn" class="small ghost" type="button" aria-label="Show room password">Show</button>
-            </div>
-            <button id="saveHostSettings" class="small primary">Save</button>
-            <button id="startCountdownBtn" class="small">3-2-1 Play</button>
-          </div>
-        </div>
+        <div id="wakeBanner" class="wake-banner" hidden>Connecting to room server… waking up may take a few seconds on first visit.</div>
 
-        <!-- Collapsible Fun Movie-Night Drawer -->
-        <div id="funDrawer" class="panel" hidden>
-          <div class="panel-head">
-            <strong style="font-size:13px">Movie Night Fun <span id="nightBadge" class="peer-tag ok" style="margin-left:6px">Night #1</span></strong>
-            <div class="row">
-              <button id="nightBumpBtn" class="small ghost" title="Start next movie night">+1 Night</button>
-              <button id="ambilightBtn" class="small ghost">Ambilight</button>
-              <button id="snapBtn" class="small ghost" title="Save current frame as PNG">Snapshot</button>
-              <button id="closeFunDrawer" class="small ghost">Close</button>
-            </div>
-          </div>
+        <div class="stage-frame">
+          <div id="ambilightGlow" class="ambilight-glow" aria-hidden="true"></div>
+          <div class="screen-wrap" id="screenWrap">
+            <div id="stageBadge" class="stage-badge" hidden></div>
+            <div id="stageHud" class="stage-hud" role="status" aria-live="polite" hidden></div>
+            <div id="fsChatToast" class="fs-chat-toast" aria-live="polite" hidden></div>
+            <div id="skipFlashLeft" class="skip-flash left" hidden>↺ -10s</div>
+            <div id="skipFlashRight" class="skip-flash right" hidden>+10s ↻</div>
+            <div id="floatLayer" class="float-layer" aria-hidden="true"></div>
+            <div id="confettiLayer" class="confetti-layer" aria-hidden="true"></div>
+            <button id="catchupBtn" class="catchup-btn" type="button" hidden>Catch up</button>
 
-          <div class="mixer-grid">
-            <div class="mixer-section">
-              <div class="mixer-title">Snack Break (Intermission)</div>
-              <div class="row">
-                <button class="small" data-break="2">2m</button>
-                <button class="small" data-break="5">5m</button>
-                <button class="small" data-break="10">10m</button>
-                <button id="endBreakBtn" class="small ghost">End</button>
-              </div>
-              <div class="mixer-title" style="margin-top:4px">Soundboard</div>
-              <div class="row">
-                <button class="small" data-sfx="dun">Dun-dun</button>
-                <button class="small" data-sfx="rimshot">Rimshot</button>
-                <button class="small" data-sfx="pop">Pop!</button>
-                <button class="small" data-sfx="cheer">Cheer</button>
-                <label class="toggle"><input type="checkbox" id="sfxMute"> Mute</label>
-              </div>
-              <div class="mixer-title" style="margin-top:4px">Plot-Twist Prediction</div>
-              <div class="row">
-                <input id="predInput" type="text" placeholder="Hidden guess (blurred until revealed)" maxlength="200">
-                <button id="predSendBtn" class="small primary">Lock</button>
-              </div>
+            <div id="countdownOverlay" class="countdown-overlay" hidden>
+              <span id="countdownNum" class="countdown-num">3</span>
+              <span class="countdown-sub">Starting together…</span>
             </div>
 
-            <div class="mixer-section">
-              <div class="panel-head">
-                <span class="mixer-title">3×3 Movie Trope Bingo</span>
-                <button id="bingoResetBtn" class="small ghost">Reset</button>
-              </div>
-              <div id="bingoGrid" class="bingo-grid"></div>
+            <div id="intermissionOverlay" class="intermission-overlay" hidden>
+              <h3>Snack Break</h3>
+              <div id="intermissionClock" class="intermission-clock">05:00</div>
+              <span id="intermissionBy" class="hint"></span>
+              <button id="intermissionResumeBtn" class="small primary" type="button" style="margin-top:8px">End Break</button>
             </div>
-          </div>
-        </div>
 
-        <div class="screen-wrap" id="screenWrap">
-          <div id="stageBadge" class="stage-badge" hidden></div>
-          <div id="stageHud" class="stage-hud" role="status" aria-live="polite" hidden></div>
-          <div id="fsChatToast" class="fs-chat-toast" aria-live="polite" hidden></div>
-          <div id="skipFlashLeft" class="skip-flash left" hidden>↺ -10s</div>
-          <div id="skipFlashRight" class="skip-flash right" hidden>+10s ↻</div>
-          <div id="floatLayer" class="float-layer" aria-hidden="true"></div>
-          <div id="confettiLayer" class="confetti-layer" aria-hidden="true"></div>
-          <button id="catchupBtn" class="catchup-btn" hidden>Catch up to friend</button>
-          <div id="countdownOverlay" class="countdown-overlay" hidden>
-            <span id="countdownNum" class="countdown-num">3</span>
-          </div>
-          <div id="intermissionOverlay" class="intermission-overlay" hidden>
-            <h3>🍿 Snack Break</h3>
-            <div id="intermissionClock" class="intermission-clock">05:00</div>
-            <span id="intermissionBy" class="hint"></span>
-            <button id="intermissionResumeBtn" class="small primary" style="margin-top:6px">End Break</button>
-          </div>
-          <div id="screen">
-            <div class="empty-stage">
-              <div class="empty-icon">🍿</div>
-              <h2>What are you watching?</h2>
-              <p>Choose an option below—everything else stays out of your way.</p>
+            <!-- Stage host (video, iframe, demo canvas, or centered empty chooser) -->
+            <div id="screen">
+              <div id="emptyStage" class="empty-stage">
+                <div class="empty-head">
+                  <h2>What are we watching?</h2>
+                  <p>Pick a source to start — drag &amp; drop a video or subtitle file anytime.</p>
+                </div>
+
+                <div id="chooser" class="chooser">
+                  <label class="choice-card featured" id="cardLocal">
+                    <span class="choice-icon" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 4v16M17 4v16M2 9h5M2 15h5M17 9h5M17 15h5M7 12h10"/></svg>
+                    </span>
+                    <span class="choice-text">
+                      <strong>Both Have the File</strong>
+                      <span>Original 4K quality · Zero buffer</span>
+                    </span>
+                    <input type="file" id="fileLocal" accept="video/*" hidden>
+                  </label>
+
+                  <label class="choice-card" id="cardStream">
+                    <span class="choice-icon" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49M7.76 16.24a6 6 0 0 1 0-8.49M19.07 4.93a10 10 0 0 1 0 14.14M4.93 19.07a10 10 0 0 1 0-14.14"/></svg>
+                    </span>
+                    <span class="choice-text">
+                      <strong>Stream to Friend</strong>
+                      <span>Only one person needs the file</span>
+                    </span>
+                    <input type="file" id="fileStream" accept="video/*" hidden>
+                  </label>
+
+                  <button id="btnLinkMode" class="choice-card" type="button">
+                    <span class="choice-icon" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M8 5.5v13l11-6.5L8 5.5z"/></svg>
+                    </span>
+                    <span class="choice-text">
+                      <strong>YouTube &amp; Links</strong>
+                      <span>Paste URL, MP4, or HLS playlist</span>
+                    </span>
+                  </button>
+
+                  <button id="btnSiteMode" class="choice-card" type="button">
+                    <span class="choice-icon" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+                    </span>
+                    <span class="choice-text">
+                      <strong>Streaming Sites</strong>
+                      <span>Share a browser tab or site sync</span>
+                    </span>
+                  </button>
+                </div>
+
+                <div class="empty-foot">
+                  <button id="playDemoBtn" class="demo-launch-btn" type="button">
+                    <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true"><path d="M7 5l12 7-12 7V5z"/></svg>
+                    <span>Watch 90s Built-in Demo Reel</span>
+                  </button>
+                </div>
+              </div>
             </div>
-          </div>
-          <div id="tapOverlay" class="stage-overlay" hidden>
-            <button id="tapBtn" class="primary">Tap to watch &amp; sync</button>
-            <span class="hint">Your browser paused autoplay until you tap.</span>
+
+            <!-- Custom Cinema Controls (for local video, direct MP4/HLS, and Demo Reel) -->
+            <div id="cinemaControls" class="cinema-controls" hidden>
+              <div class="cc-seek-wrap" id="ccSeekWrap">
+                <div id="ccHeatmap" class="cc-heatmap" aria-hidden="true"></div>
+                <div id="ccPins" class="cc-pins" aria-label="Scene bookmarks"></div>
+                <div id="ccHoverTime" class="cc-hover-time" hidden>0:00</div>
+                <input id="ccSeek" class="cc-seek" type="range" min="0" max="100" step="0.1" value="0" aria-label="Seek timeline">
+              </div>
+              <div class="cc-row">
+                <div class="cc-group">
+                  <button id="ccPlayBtn" class="cc-btn cc-play" type="button" aria-label="Play or pause"></button>
+                  <button id="ccBackBtn" class="cc-btn" type="button" title="Back 10s (←)" aria-label="Rewind 10 seconds">-10s</button>
+                  <button id="ccFwdBtn" class="cc-btn" type="button" title="Forward 10s (→)" aria-label="Forward 10 seconds">+10s</button>
+                  <span id="ccTime" class="cc-time">0:00 / 0:00</span>
+                </div>
+                <div class="cc-group">
+                  <button id="ccMuteBtn" class="cc-btn cc-icon-btn" type="button" title="Mute (M)" aria-label="Mute"></button>
+                  <input id="ccVol" class="cc-vol" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume">
+                  <button id="ccBmBtn" class="cc-btn cc-icon-btn" type="button" title="Bookmark this moment (B)" aria-label="Bookmark moment">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4h12v16l-6-4-6 4V4z"/></svg>
+                  </button>
+                  <button id="ccSnapBtn" class="cc-btn cc-icon-btn" type="button" title="Save snapshot PNG" aria-label="Save snapshot">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+                  </button>
+                  <div class="popover-anchor">
+                    <button id="ccTuneBtn" class="cc-btn" type="button" title="Picture &amp; fit tuning" aria-expanded="false" aria-controls="tunePopover">Tune</button>
+                    <div id="tunePopover" class="popover-card tune-popover" hidden>
+                      <div class="popover-title">Picture &amp; Fit</div>
+                      <div class="mixer-row"><span>Brightness</span><input id="picBright" type="range" min="0.5" max="1.6" step="0.05" value="1"><strong id="picBrightVal">100%</strong></div>
+                      <div class="mixer-row"><span>Contrast</span><input id="picContrast" type="range" min="0.6" max="1.6" step="0.05" value="1"><strong id="picContrastVal">100%</strong></div>
+                      <div class="mixer-row"><span>Saturation</span><input id="picSat" type="range" min="0" max="1.8" step="0.05" value="1"><strong id="picSatVal">100%</strong></div>
+                      <div class="mixer-row"><span>Warmth</span><input id="picWarm" type="range" min="0" max="0.45" step="0.05" value="0"><strong id="picWarmVal">0%</strong></div>
+                      <div class="row" style="justify-content:space-between;margin-top:4px">
+                        <select id="picFit" class="small-select" title="Video aspect fit">
+                          <option value="contain" selected>Fit (Full)</option>
+                          <option value="cover">Fill (Crop)</option>
+                        </select>
+                        <button id="picResetBtn" class="small ghost" type="button">Reset</button>
+                      </div>
+                    </div>
+                  </div>
+                  <select id="ccRate" class="cc-select" title="Playback speed" aria-label="Playback speed">
+                    <option value="0.5">0.5×</option>
+                    <option value="0.75">0.75×</option>
+                    <option value="1" selected>1×</option>
+                    <option value="1.25">1.25×</option>
+                    <option value="1.5">1.5×</option>
+                    <option value="2">2×</option>
+                  </select>
+                  <button id="ccAmbiBtn" class="cc-btn" type="button" title="Toggle Ambilight glow" aria-pressed="false">Glow</button>
+                  <button id="ccPipBtn" class="cc-btn" type="button" title="Picture-in-Picture" hidden>PiP</button>
+                  <button id="ccFullBtn" class="cc-btn cc-icon-btn" type="button" title="Fullscreen (F)" aria-label="Toggle fullscreen">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div id="tapOverlay" class="stage-overlay" hidden>
+              <button id="tapBtn" class="primary" type="button">Tap to watch &amp; sync</button>
+              <span class="hint">Your browser paused autoplay until you tap.</span>
+            </div>
+
+            <!-- Inline Overlay Drawer: YouTube / Link -->
+            <div id="linkDrawer" class="stage-sheet" hidden>
+              <div class="sheet-card">
+                <div class="panel-head">
+                  <strong>Play YouTube, MP4, or HLS Link</strong>
+                  <button id="closeLinkDrawer" class="small ghost" type="button">Close</button>
+                </div>
+                <div class="row">
+                  <input id="url" type="url" placeholder="Paste https://youtube.com/watch?v=… or .mp4 / .m3u8">
+                  <button id="load" class="primary small" type="button">Play now</button>
+                  <button id="queueAddBtn" class="small" type="button">+ Queue</button>
+                </div>
+                <label class="switch-row">
+                  <input type="checkbox" id="autoPauseAd" checked>
+                  <span class="switch-ui"></span>
+                  <span>Auto-pause when a friend gets a YouTube ad</span>
+                </label>
+                <p id="linkWarn" class="hint warn" hidden></p>
+              </div>
+            </div>
+
+            <!-- Inline Overlay Drawer: Sites / Tab Share -->
+            <div id="siteDrawer" class="stage-sheet" hidden>
+              <div class="sheet-card">
+                <div class="panel-head">
+                  <strong>Share a Browser Tab or Streaming Site</strong>
+                  <button id="closeSiteDrawer" class="small ghost" type="button">Close</button>
+                </div>
+                <p class="hint">On desktop Chrome/Edge, share any tab (check "Share tab audio"). On mobile or third-party players like Cinejoy, paste the room invite into the Watch Party extension or Android app.</p>
+                <div class="row">
+                  <button id="shareScreen" class="primary small" type="button">Share browser tab</button>
+                  <button id="stopStreamScreen" class="danger small" type="button" hidden>Stop sharing</button>
+                </div>
+                <p id="screenWarn" class="hint warn" hidden></p>
+                <div class="ext-box">
+                  <code id="extInvite">—</code>
+                  <button id="copyInviteExt" class="small" type="button">Copy</button>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 
         <!-- Viewer controls for P2P local-file streams -->
         <div id="remoteControls" class="remote-controls" hidden>
           <div id="remoteSeekRow" class="seek-row">
-            <input id="remoteSeek" type="range" min="0" max="100" step="0.1" value="0">
+            <input id="remoteSeek" type="range" min="0" max="100" step="0.1" value="0" aria-label="Stream seek">
             <span id="remoteTime" class="time-label">0:00 / 0:00</span>
           </div>
           <div class="ctrl-row">
             <div class="ctrl-group" id="remotePlayControls">
-              <button id="rBack" class="small">-10s</button>
-              <button id="rToggle" class="small primary">Play</button>
-              <button id="rFwd" class="small">+10s</button>
-              <select id="rRate" title="Playback speed">
+              <button id="rBack" class="small" type="button">-10s</button>
+              <button id="rToggle" class="small primary" type="button">Play</button>
+              <button id="rFwd" class="small" type="button">+10s</button>
+              <select id="rRate" class="small-select" title="Playback speed">
                 <option value="0.5">0.5×</option>
                 <option value="0.75">0.75×</option>
                 <option value="1" selected>1×</option>
@@ -192,305 +397,521 @@
               </select>
             </div>
             <div class="ctrl-group">
-              <button id="rMute" class="small ghost">Mute</button>
-              <input id="rVol" type="range" min="0" max="1" step="0.05" value="1">
-              <button id="rFull" class="small ghost">Full</button>
-              <button id="rPip" class="small ghost">PiP</button>
-              <button id="rReconnect" class="small ghost">Retry</button>
+              <button id="rMute" class="small ghost" type="button">Mute</button>
+              <input id="rVol" type="range" min="0" max="1" step="0.05" value="1" aria-label="Stream volume">
+              <button id="rFull" class="small ghost" type="button">Full</button>
+              <button id="rPip" class="small ghost" type="button">PiP</button>
+              <button id="rReconnect" class="small ghost" type="button">Retry</button>
             </div>
           </div>
         </div>
 
-        <!-- Built-in Voice Chat + Movie Loudness Boost + Studio Mixer -->
-        <div class="audio-bar">
-          <div class="audio-group">
-            <button id="voiceJoinBtn" class="small primary">🎙 Join Voice</button>
-            <button id="voiceMuteBtn" class="small ghost" hidden>Mute</button>
-            <button id="voiceDeafenBtn" class="small ghost" hidden title="Mute your mic and all friends">Deafen</button>
-            <button id="hpBtn" class="small ghost" hidden title="Toggle headphones badge" aria-label="Toggle headphones badge" aria-pressed="false">🎧</button>
-            <button id="pttBtn" class="small ghost" hidden title="Hold to talk (or hold V)">Hold Talk</button>
-          </div>
-          <div class="audio-group">
-            <select id="audioPreset" class="small" title="Movie audio preset" style="min-height:32px;font-size:12px">
-              <option value="normal">Movie: Normal</option>
-              <option value="loud" selected>Movie: Loud &amp; Clear</option>
-              <option value="night">Movie: Night Mode</option>
-              <option value="cinema">Movie: Cinema Bass</option>
-            </select>
-            <label class="slider-label" title="Clean limiter-protected movie boost up to 350%">
-              Boost
-              <input id="movieBoost" type="range" min="1" max="3.5" step="0.1" value="1.2">
-              <strong id="movieBoostVal">120%</strong>
+        <!-- Unified Compact Dock (Playback/Source left | Voice & Audio right) -->
+        <div class="dock-bar">
+          <div class="dock-group dock-left">
+            <span id="fileInfo" class="now-playing-text">No video selected</span>
+            <label class="file-btn small-chip" id="subBtnWrap" hidden>
+              + Subtitles
+              <input type="file" id="subFile" accept=".srt,.vtt,text/vtt" hidden>
             </label>
-            <button id="mixerToggleBtn" class="small ghost" title="Open Voice & Audio Mixer" aria-expanded="false" aria-controls="mixerDrawer">⚙ Audio</button>
+            <button id="subMinus" class="small ghost" type="button" hidden title="Shift subtitles -0.5s">-0.5s</button>
+            <button id="subPlus" class="small ghost" type="button" hidden title="Shift subtitles +0.5s">+0.5s</button>
+            <button id="subStyleBtn" class="small ghost" type="button" hidden>CC Style</button>
+            <button id="sendCopyBtn" class="small ghost" type="button" hidden title="Send exact lossless file copy via P2P">Send Copy</button>
+            <button id="pipBtn" class="small ghost" type="button" hidden title="Picture-in-Picture">PiP</button>
+            <select id="streamQuality" class="small-select" hidden title="Stream quality">
+              <option value="smooth">Smooth (1 Mbps)</option>
+              <option value="balanced" selected>Balanced (2.2 Mbps)</option>
+              <option value="high">High (4.5 Mbps)</option>
+              <option value="ultra">Ultra (8 Mbps)</option>
+            </select>
+            <button id="stopStreamFile" class="danger small" type="button" hidden>Stop</button>
+            <button id="changeVideoBtn" class="small ghost" type="button" hidden>Change</button>
+          </div>
+
+          <div class="dock-divider" aria-hidden="true"></div>
+
+          <div class="dock-group dock-right">
+            <button id="voiceJoinBtn" class="small" type="button">Join Voice</button>
+            <button id="voiceMuteBtn" class="small ghost" type="button" hidden>Mute</button>
+            <button id="voiceDeafenBtn" class="small ghost" type="button" hidden title="Mute mic and friends">Deafen</button>
+            <button id="hpBtn" class="small ghost" type="button" hidden title="Toggle headphones badge" aria-label="Toggle headphones badge" aria-pressed="false">🎧</button>
+            <button id="pttBtn" class="small ghost" type="button" hidden title="Hold to talk (or hold V)">Hold Talk</button>
+            <select id="audioPreset" class="small-select" title="Movie audio preset">
+              <option value="normal">Audio: Normal</option>
+              <option value="loud" selected>Audio: Loud &amp; Clear</option>
+              <option value="night">Audio: Night Mode</option>
+              <option value="cinema">Audio: Cinema Bass</option>
+            </select>
+            <button id="mixerToggleBtn" class="small ghost" type="button" title="Open Voice &amp; Audio Studio" aria-expanded="false" aria-controls="mixerModal">Studio</button>
           </div>
         </div>
 
-        <!-- Collapsible Voice & Audio Mixer -->
-        <div id="mixerDrawer" class="panel" hidden>
-          <div class="panel-head">
-            <strong style="font-size:13px">Voice &amp; Movie Audio Mixer</strong>
-            <button id="closeMixerBtn" class="small ghost">Close</button>
-          </div>
-          <div class="mixer-grid">
-            <div class="mixer-section">
-              <div class="mixer-title">Movie Audio</div>
-              <div class="mixer-row">
-                <span>Master Boost</span>
-                <input id="movieBoostMirror" type="range" min="1" max="3.5" step="0.1" value="1.2">
-                <strong id="movieBoostMirrorVal">120%</strong>
-              </div>
-              <label class="toggle"><input type="checkbox" id="vocalEq" checked> Dialogue Clarity (+6 dB @ 2.6 kHz)</label>
-              <label class="toggle"><input type="checkbox" id="duckMode" checked> Smooth duck movie when friend talks</label>
-              <div class="mixer-row">
-                <span>Duck Level</span>
-                <input id="duckLevel" type="range" min="0" max="1" step="0.05" value="0.55">
-                <strong id="duckLevelVal">55%</strong>
-              </div>
-              <div class="mixer-row" id="outDeviceRow" hidden>
-                <span>Output</span>
-                <select id="outDevice" style="flex:1;min-height:32px;font-size:12px"></select>
-              </div>
-            </div>
-
-            <div class="mixer-section">
-              <div class="mixer-title">Voice Chat Studio</div>
-              <div class="mixer-row">
-                <span>Friends Boost</span>
-                <input id="voiceVol" type="range" min="0" max="3" step="0.05" value="1.5">
-                <strong id="voiceVolVal">150%</strong>
-              </div>
-              <div class="mixer-row">
-                <span>My Mic Gain</span>
-                <input id="micGain" type="range" min="0" max="2.5" step="0.05" value="1.2">
-                <strong id="micGainVal">120%</strong>
-              </div>
-              <div class="mixer-row">
-                <span>Noise Gate</span>
-                <input id="micGate" type="range" min="0" max="40" step="1" value="8">
-                <strong id="micGateVal">8</strong>
-              </div>
-              <div class="mic-meter" title="Your live mic level (amber line = gate threshold)">
-                <div id="micMeterFill" class="mic-meter-fill"></div>
-                <div id="micGateMark" class="mic-gate-mark" style="left:20%"></div>
-              </div>
-              <div class="mixer-row">
-                <span>Voice FX</span>
-                <select id="voiceFx" style="flex:1;min-height:32px;font-size:12px">
-                  <option value="normal" selected>Normal</option>
-                  <option value="radio">Walkie Radio</option>
-                  <option value="deep">Deep Trailer</option>
-                  <option value="bright">Chipmunk Bright</option>
-                  <option value="robot">Sci-Fi Robot</option>
-                </select>
-              </div>
-              <div class="row" style="gap:10px">
-                <label class="toggle"><input type="checkbox" id="pttMode"> PTT (hold V)</label>
-                <label class="toggle"><input type="checkbox" id="optEcho" checked> Echo cancel</label>
-                <label class="toggle"><input type="checkbox" id="optNoise" checked> Noise suppress</label>
-                <label class="toggle"><input type="checkbox" id="optAgc"> Auto-gain</label>
-              </div>
-              <div id="perPeerVols" class="per-peer-vols"></div>
-              <div class="row" style="justify-content:space-between;border-top:1px solid var(--border);padding-top:8px">
-                <button id="micTestBtn" class="small ghost" type="button">Test Mic (Self-Hear)</button>
-                <button id="diagBtn" class="small ghost" type="button" aria-expanded="false" aria-controls="diagBox">Diagnostics</button>
-              </div>
-              <pre id="diagBox" class="diag-box" hidden></pre>
-            </div>
-          </div>
+        <!-- Compact contextual strips (only visible when relevant) -->
+        <div id="subStyleBar" class="ctx-strip" hidden>
+          <span class="hint">Subtitle style:</span>
+          <select id="subSize" class="small-select" title="Subtitle size">
+            <option value="0.9em">Small</option>
+            <option value="1.05em" selected>Normal</option>
+            <option value="1.3em">Large</option>
+            <option value="1.55em">XL</option>
+          </select>
+          <select id="subColor" class="small-select" title="Subtitle color">
+            <option value="#ffffff" selected>White</option>
+            <option value="#f5c451">Amber</option>
+            <option value="#a7f3d0">Mint</option>
+          </select>
+          <select id="subBg" class="small-select" title="Subtitle background">
+            <option value="rgba(11,13,18,0.88)" selected>Dark box</option>
+            <option value="rgba(11,13,18,0.45)">Soft box</option>
+            <option value="transparent">No box</option>
+          </select>
         </div>
 
-        <!-- Neat 2×2 Chooser -->
-        <div id="chooser" class="chooser">
-          <label class="choice-card featured" id="cardLocal">
-            <span class="choice-icon">🎬</span>
-            <span class="choice-text">
-              <strong>Both Have the File</strong>
-              <span>Best 4K quality · Zero buffer</span>
-            </span>
-            <input type="file" id="fileLocal" accept="video/*" hidden>
-          </label>
-
-          <label class="choice-card" id="cardStream">
-            <span class="choice-icon">📡</span>
-            <span class="choice-text">
-              <strong>Stream to Friend</strong>
-              <span>Only you need the file</span>
-            </span>
-            <input type="file" id="fileStream" accept="video/*" hidden>
-          </label>
-
-          <button id="btnLinkMode" class="choice-card" type="button">
-            <span class="choice-icon">▶</span>
-            <span class="choice-text">
-              <strong>YouTube / Queue</strong>
-              <span>Paste URL · Playlist · Ad-pause</span>
-            </span>
-          </button>
-
-          <button id="btnSiteMode" class="choice-card" type="button">
-            <span class="choice-icon">📺</span>
-            <span class="choice-text">
-              <strong>Cinejoy / Sites</strong>
-              <span>Share tab or APK / ext</span>
-            </span>
-          </button>
-        </div>
-
-        <!-- Drawer: YouTube / Link / Queue -->
-        <div id="linkDrawer" class="panel" hidden>
+        <div id="xferBanner" class="ctx-strip" hidden>
+          <span id="xferText" class="hint"></span>
           <div class="row">
-            <input id="url" type="url" placeholder="Paste YouTube, .mp4, .webm, or .m3u8 link">
-            <button id="load" class="primary small">Play</button>
-            <button id="queueAddBtn" class="small">+ Queue</button>
-            <button id="closeLinkDrawer" class="small ghost">Back</button>
+            <button id="xferAcceptBtn" class="small primary" type="button" hidden>Accept</button>
+            <button id="xferPlayBtn" class="small primary" type="button" hidden>Play now</button>
+            <button id="xferSaveBtn" class="small ghost" type="button" hidden>Save</button>
+            <button id="xferCancelBtn" class="small danger" type="button" hidden>Cancel</button>
           </div>
-          <label class="toggle">
-            <input type="checkbox" id="autoPauseAd" checked>
-            Auto-pause when a friend gets a YouTube ad
-          </label>
-          <div id="queueWrap" hidden>
-            <div class="panel-head" style="margin-bottom:4px">
-              <span class="hint"><strong>Up Next Queue</strong></span>
-              <button id="queueNextBtn" class="small ghost">Play next</button>
-            </div>
-            <div id="queueList" class="queue-list"></div>
-          </div>
-          <div style="border-top:1px solid var(--border);padding-top:8px">
-            <div class="panel-head" style="margin-bottom:5px">
-              <span class="hint"><strong>Shared Watchlist</strong></span>
-            </div>
-            <div class="row">
-              <input id="wlTitle" type="text" placeholder="Movie/show title (or URL)">
-              <button id="wlAddBtn" class="small">+ Save</button>
-            </div>
-            <div id="wlList" class="queue-list" style="margin-top:6px"></div>
-          </div>
-          <p id="linkWarn" class="hint warn" hidden></p>
+          <div id="xferBarWrap" class="progress-bar-wrap" hidden><div id="xferBarFill" class="progress-bar-fill"></div></div>
         </div>
 
-        <!-- Drawer: Cinejoy / Sites -->
-        <div id="siteDrawer" class="panel" hidden>
-          <div class="panel-head">
-            <strong style="font-size:13px">Watch Cinejoy / streaming sites</strong>
-            <button id="closeSiteDrawer" class="small ghost">Back</button>
-          </div>
+        <div id="resumeBanner" class="ctx-strip" hidden>
+          <span id="resumeText" class="hint"></span>
           <div class="row">
-            <button id="shareScreen" class="primary small">Share browser tab (Desktop)</button>
-            <button id="stopStreamScreen" class="danger small" hidden>Stop sharing</button>
-          </div>
-          <p id="screenWarn" class="hint warn" hidden></p>
-          <div class="ext-box">
-            <div><span class="hint">Invite (paste in APK or extension):</span> <code id="extInvite">—</code></div>
-            <button id="copyInviteExt" class="small primary">Copy</button>
+            <button id="resumeBtn" class="small primary" type="button">Resume</button>
+            <button id="resumeDismissBtn" class="small ghost" type="button">Dismiss</button>
           </div>
         </div>
 
-        <!-- Compact Active Media Bar -->
-        <div id="activeBar" class="panel" hidden>
-          <div class="panel-head">
-            <span id="fileInfo" class="hint" style="color:var(--text);font-weight:600">Playing</span>
-            <div class="row">
-              <label class="file-btn" id="subBtnWrap">
-                + Subtitles
-                <input type="file" id="subFile" accept=".srt,.vtt,text/vtt" hidden>
-              </label>
-              <button id="subMinus" class="small ghost" hidden title="Shift subtitles 0.5s earlier">-0.5s</button>
-              <button id="subPlus" class="small ghost" hidden title="Shift subtitles 0.5s later">+0.5s</button>
-              <button id="subStyleBtn" class="small ghost" hidden>Style</button>
-              <button id="sendCopyBtn" class="small ghost" hidden title="Send exact lossless file copy via P2P DataChannel">Send Copy</button>
-              <button id="pipBtn" class="small ghost" hidden title="Picture-in-Picture">PiP</button>
-              <select id="streamQuality" hidden title="Stream quality">
-                <option value="smooth">Smooth (1.2 Mbps)</option>
-                <option value="balanced" selected>Balanced (2.5 Mbps)</option>
-                <option value="high">High (4.5 Mbps)</option>
-                <option value="ultra">Ultra (8 Mbps)</option>
-              </select>
-              <button id="stopStreamFile" class="danger small" hidden>Stop</button>
-              <button id="changeVideoBtn" class="small ghost">Change</button>
-            </div>
-          </div>
-          <div id="subStyleBar" class="row" hidden>
-            <select id="subSize" title="Subtitle size">
-              <option value="0.9em">Small</option>
-              <option value="1.05em" selected>Normal</option>
-              <option value="1.3em">Large</option>
-              <option value="1.55em">XL</option>
-            </select>
-            <select id="subColor" title="Subtitle color">
-              <option value="#ffffff" selected>White</option>
-              <option value="#f5c451">Yellow</option>
-            </select>
-            <select id="subBg" title="Subtitle background">
-              <option value="rgba(11,13,18,0.88)" selected>Dark box</option>
-              <option value="rgba(11,13,18,0.45)">Soft box</option>
-              <option value="transparent">No box</option>
-            </select>
-          </div>
-          <div id="xferBanner" class="panel" style="padding:8px;background:var(--surface-2)" hidden>
-            <div class="panel-head">
-              <span id="xferText" class="hint"></span>
-              <div class="row">
-                <button id="xferAcceptBtn" class="small primary" hidden>Accept</button>
-                <button id="xferPlayBtn" class="small primary" hidden>Play now</button>
-                <button id="xferSaveBtn" class="small ghost" hidden>Save</button>
-                <button id="xferCancelBtn" class="small danger" hidden>Cancel</button>
-              </div>
-            </div>
-            <div id="xferBarWrap" class="progress-bar-wrap" hidden><div id="xferBarFill" class="progress-bar-fill"></div></div>
-          </div>
-          <div id="resumeBanner" class="panel-head" hidden>
-            <span id="resumeText" class="hint"></span>
-            <button id="resumeBtn" class="small primary">Resume</button>
-          </div>
+        <div id="metaNotices" class="meta-notices">
           <p id="streamStats" class="hint" hidden></p>
           <p id="matchBanner" class="hint ok" hidden></p>
           <p id="fileWarn" class="hint warn" hidden></p>
         </div>
       </section>
 
+      <!-- RIGHT: PERSISTENT TABBED RAIL (no layout jumps!) -->
       <aside class="side-col">
-        <div class="card">
-          <div class="card-title">
-            <span>In room</span>
-            <span id="peerCount">0</span>
-          </div>
-          <div id="peers" class="peers-list"></div>
-        </div>
+        <nav class="rail-tabs" role="tablist" aria-label="Room panels">
+          <button class="rail-tab active" data-tab="chat" role="tab" aria-selected="true" type="button">Chat <span id="tabChatBadge" class="tab-badge" hidden></span></button>
+          <button class="rail-tab" data-tab="queue" role="tab" aria-selected="false" type="button">Up Next <span id="tabQueueBadge" class="tab-badge" hidden></span></button>
+          <button class="rail-tab" data-tab="play" role="tab" aria-selected="false" type="button">Play</button>
+          <button class="rail-tab" data-tab="people" role="tab" aria-selected="false" type="button">People <span id="peerCount" class="tab-count">1</span></button>
+        </nav>
 
-        <div class="card chat-card">
-          <div class="card-title">
-            <span>Chat &amp; reactions</span>
-            <span class="row" style="gap:6px">
-              <span id="unreadBadge" class="peer-tag ok" hidden></span>
-              <button id="clearChatBtn" class="kick-btn" type="button" hidden title="Clear room chat (host)">Clear</button>
-            </span>
+        <!-- TAB 1: CHAT -->
+        <div class="rail-pane active" id="pane-chat" role="tabpanel">
+          <div id="pinnedBanner" class="pinned-banner" hidden>
+            <div class="pinned-body">
+              <span class="pinned-label">Pinned</span>
+              <span id="pinnedText"></span>
+            </div>
+            <button id="unpinBtn" class="kick-btn" type="button" title="Unpin message" hidden>×</button>
           </div>
-          <div id="log"></div>
-          <div id="pollCreator" class="panel" style="padding:8px;background:var(--surface-2)" hidden>
+
+          <div class="pane-toolbar">
+            <span class="pane-label">Live chat</span>
+            <button id="clearChatBtn" class="kick-btn" type="button" hidden title="Clear room chat (host)">Clear</button>
+          </div>
+
+          <div id="log" class="chat-log"></div>
+
+          <button id="unreadBadge" class="unread-pill" type="button" hidden>New messages ↓</button>
+          <div id="typingBar" class="typing-bar" hidden></div>
+
+          <div id="replyBar" class="reply-bar" hidden>
+            <span id="replyPreview"></span>
+            <button id="replyCancelBtn" class="kick-btn" type="button" aria-label="Cancel reply">×</button>
+          </div>
+
+          <div id="pollCreator" class="inline-card" hidden>
             <input id="pollQ" type="text" placeholder="Question (e.g. What next?)">
-            <input id="pollOpts" type="text" placeholder="Options separated by comma">
+            <input id="pollOpts" type="text" placeholder="Options, comma separated">
             <div class="row">
-              <button id="pollSendBtn" class="small primary">Post poll</button>
-              <button id="pollCancelBtn" class="small ghost">Cancel</button>
+              <button id="pollSendBtn" class="small primary" type="button">Post poll</button>
+              <button id="pollCancelBtn" class="small ghost" type="button">Cancel</button>
             </div>
           </div>
-          <div id="reacts" class="reacts"></div>
-          <div class="chat-input">
-            <button id="pollOpenBtn" class="small ghost" title="Create a poll">Poll</button>
-            <button id="dropTsBtn" class="small ghost" title="Tag current movie timestamp" aria-label="Tag current movie timestamp" aria-pressed="false">⏱</button>
-            <input id="msg" placeholder="Message…" maxlength="400" enterkeyhint="send" aria-label="Chat message">
-            <button id="say" class="primary">Send</button>
+
+          <div id="reacts" class="reacts" aria-label="Quick reactions"></div>
+
+          <div class="chat-input-wrap">
+            <button id="pollOpenBtn" class="small ghost tool-btn" type="button" title="Create a quick poll">Poll</button>
+            <button id="dropTsBtn" class="small ghost tool-btn" type="button" title="Tag current video timestamp" aria-label="Tag timestamp" aria-pressed="false">@t</button>
+            <input id="msg" type="text" placeholder="Message or ||spoiler||" maxlength="400" enterkeyhint="send" aria-label="Chat message">
+            <button id="say" class="primary small" type="button">Send</button>
+          </div>
+        </div>
+
+        <!-- TAB 2: UP NEXT (Queue + Scene Moments + Watchlist) -->
+        <div class="rail-pane" id="pane-queue" role="tabpanel" hidden>
+          <div class="rail-scroll">
+            <div class="rail-section">
+              <div class="pane-toolbar">
+                <span class="pane-label">Up Next Queue</span>
+                <div class="row" style="gap:4px">
+                  <button id="queueNextBtn" class="small ghost" type="button">Play next</button>
+                  <button id="queueClearBtn" class="small ghost" type="button" hidden>Clear</button>
+                </div>
+              </div>
+              <div class="row" style="gap:6px">
+                <input id="qUrlInput" type="url" placeholder="Add YouTube or video URL…">
+                <button id="qQuickAddBtn" class="small primary" type="button">+</button>
+              </div>
+              <div id="queueWrap" hidden>
+                <div id="queueList" class="media-list"></div>
+              </div>
+              <p id="queueEmpty" class="empty-mini">Queue is empty. Paste a YouTube or video link above.</p>
+            </div>
+
+            <div class="rail-section">
+              <div class="pane-toolbar">
+                <span class="pane-label">Scene Moments</span>
+                <span id="bmCount" class="tab-count">0</span>
+              </div>
+              <div class="row" style="gap:6px">
+                <input id="bmNoteInput" type="text" placeholder="Note for current moment…" maxlength="80">
+                <button id="bmAddBtn" class="small" type="button">Save</button>
+              </div>
+              <div id="momentsList" class="media-list"></div>
+            </div>
+
+            <div class="rail-section">
+              <div class="pane-toolbar">
+                <span class="pane-label">Shared Watchlist</span>
+              </div>
+              <div class="row" style="gap:6px">
+                <input id="wlTitle" type="text" placeholder="Movie/show title or URL">
+                <button id="wlAddBtn" class="small" type="button">Save</button>
+              </div>
+              <div id="wlList" class="media-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 3: PLAY (Night Streak, Intermission, Soundboard, Predictions, Bingo) -->
+        <div class="rail-pane" id="pane-play" role="tabpanel" hidden>
+          <div class="rail-scroll">
+            <div class="rail-section night-card">
+              <div>
+                <div class="pane-label">Movie Night Streak</div>
+                <div class="night-big"><span id="nightBadge">Night #1</span></div>
+              </div>
+              <div class="row" style="gap:6px">
+                <button id="nightBumpBtn" class="small ghost" type="button">+1</button>
+                <button id="openRecapBtn" class="small primary" type="button">Recap Card</button>
+              </div>
+            </div>
+
+            <div class="rail-section">
+              <div class="pane-toolbar">
+                <span class="pane-label">Snack Break</span>
+                <button id="endBreakBtn" class="small ghost" type="button" disabled>End</button>
+              </div>
+              <div class="btn-grid-3">
+                <button class="small" data-break="2" type="button">2 min</button>
+                <button class="small" data-break="5" type="button">5 min</button>
+                <button class="small" data-break="10" type="button">10 min</button>
+              </div>
+            </div>
+
+            <div class="rail-section">
+              <div class="pane-toolbar">
+                <span class="pane-label">Soundboard</span>
+                <label class="switch-row compact">
+                  <input type="checkbox" id="sfxMute">
+                  <span class="switch-ui"></span>
+                  <span>Mute</span>
+                </label>
+              </div>
+              <div class="btn-grid-3">
+                <button class="small" data-sfx="dun" type="button">Dun-dun</button>
+                <button class="small" data-sfx="rimshot" type="button">Rimshot</button>
+                <button class="small" data-sfx="pop" type="button">Pop!</button>
+                <button class="small" data-sfx="cheer" type="button">Cheer</button>
+                <button class="small" data-sfx="clap" type="button">Clap</button>
+                <button class="small" data-sfx="buzzer" type="button">Buzzer</button>
+              </div>
+            </div>
+
+            <div class="rail-section">
+              <div class="pane-label">Plot-Twist Prediction</div>
+              <div class="row" style="gap:6px">
+                <input id="predInput" type="text" placeholder="Blurred guess in chat…" maxlength="200">
+                <button id="predSendBtn" class="small primary" type="button">Lock</button>
+              </div>
+            </div>
+
+            <div class="rail-section">
+              <div class="pane-toolbar">
+                <span class="pane-label">3×3 Trope Bingo</span>
+                <div class="row" style="gap:4px">
+                  <select id="bingoPackSel" class="small-select" title="Trope pack">
+                    <option value="action" selected>Action</option>
+                    <option value="horror">Horror</option>
+                    <option value="romcom">Rom-Com</option>
+                  </select>
+                  <button id="bingoResetBtn" class="small ghost" type="button">Reset</button>
+                </div>
+              </div>
+              <div id="bingoGrid" class="bingo-grid"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 4: PEOPLE (Roster + Profile Status + Host Controls & Themes) -->
+        <div class="rail-pane" id="pane-people" role="tabpanel" hidden>
+          <div class="rail-scroll people-scroll">
+            <div class="rail-section">
+              <div class="pane-label">Your status</div>
+              <div class="status-chips" id="myStatusChips">
+                <button class="chip-btn active" data-status="none" type="button">Ready</button>
+                <button class="chip-btn" data-status="eating" type="button">Eating</button>
+                <button class="chip-btn" data-status="headphones" type="button">Focused</button>
+                <button class="chip-btn" data-status="brb" type="button">BRB</button>
+                <button class="chip-btn" data-status="hyped" type="button">Hyped</button>
+              </div>
+            </div>
+
+            <div class="rail-section">
+              <div class="pane-toolbar">
+                <span class="pane-label">In room</span>
+                <span id="hostBadgePill" class="peer-tag ok" hidden>You are Host</span>
+              </div>
+              <div id="peers" class="peers-stack"></div>
+            </div>
+
+            <div class="rail-section" id="roomThemeSection">
+              <div class="pane-label">Theater theme</div>
+              <div class="theme-grid" id="themePicker">
+                <button class="theme-swatch active" data-theme="obsidian" type="button"><span style="background:#f5c451"></span>Obsidian</button>
+                <button class="theme-swatch" data-theme="velvet" type="button"><span style="background:#fb7185"></span>Velvet</button>
+                <button class="theme-swatch" data-theme="midnight" type="button"><span style="background:#38bdf8"></span>Midnight</button>
+                <button class="theme-swatch" data-theme="sepia" type="button"><span style="background:#d99b52"></span>35mm</button>
+              </div>
+            </div>
+
+            <div class="rail-section" id="hostDrawer" hidden>
+              <div class="pane-toolbar">
+                <span class="pane-label">Host Controls</span>
+                <button id="startCountdownBtn" class="small primary" type="button">3-2-1 Play</button>
+              </div>
+              <div class="field">
+                <label for="setRoomTitle">Room title</label>
+                <input id="setRoomTitle" type="text" placeholder="e.g. Friday Sci-Fi Night" maxlength="60">
+              </div>
+              <div class="field">
+                <label for="setRoomPwd">Room password (blank = open)</label>
+                <div class="input-with-action">
+                  <input id="setRoomPwd" type="password" placeholder="Leave blank to unlock" maxlength="64" autocomplete="new-password">
+                  <button id="toggleHostPwdBtn" class="inline-action" type="button" aria-label="Show room password">Show</button>
+                </div>
+              </div>
+              <label class="switch-row">
+                <input type="checkbox" id="lockControls">
+                <span class="switch-ui"></span>
+                <span>Only host can pause, skip, or load video</span>
+              </label>
+              <label class="switch-row">
+                <input type="checkbox" id="autoPauseBuffer">
+                <span class="switch-ui"></span>
+                <span>Auto-pause when a friend buffers</span>
+              </label>
+              <button id="saveHostSettings" class="small primary" type="button" style="width:100%">Save Room Settings</button>
+            </div>
           </div>
         </div>
       </aside>
     </div>
   </main>
 
+  <!-- ==================== MODALS ==================== -->
+
+  <!-- Voice & Movie Audio Studio Modal -->
+  <div id="mixerModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-wide" role="dialog" aria-modal="true" aria-labelledby="mixerModalTitle">
+      <div class="panel-head">
+        <strong id="mixerModalTitle" style="font-size:15px">Voice &amp; Movie Audio Studio</strong>
+        <button id="closeMixerBtn" class="small ghost" type="button">Done</button>
+      </div>
+      <div class="mixer-grid">
+        <div class="mixer-section">
+          <div class="mixer-title">Movie Audio Chain</div>
+          <div class="mixer-row">
+            <span>Master Boost</span>
+            <input id="movieBoost" type="range" min="1" max="3.5" step="0.1" value="1.2">
+            <strong id="movieBoostVal">120%</strong>
+          </div>
+          <div class="mixer-row">
+            <span>Duck Level</span>
+            <input id="duckLevel" type="range" min="0" max="1" step="0.05" value="0.55">
+            <strong id="duckLevelVal">55%</strong>
+          </div>
+          <label class="switch-row">
+            <input type="checkbox" id="vocalEq" checked>
+            <span class="switch-ui"></span>
+            <span>Dialogue Clarity (+6 dB @ 2.6 kHz)</span>
+          </label>
+          <label class="switch-row">
+            <input type="checkbox" id="duckMode" checked>
+            <span class="switch-ui"></span>
+            <span>Smoothly duck movie when friends talk</span>
+          </label>
+          <div class="mixer-row" id="outDeviceRow" hidden>
+            <span>Output</span>
+            <select id="outDevice" class="small-select" style="flex:1"></select>
+          </div>
+          <div class="mixer-divider"></div>
+          <div class="mixer-title">Diagnostics</div>
+          <pre id="diagBox" class="diag-box"></pre>
+          <button id="copyDiagBtn" class="small ghost" type="button">Copy Diagnostics Report</button>
+        </div>
+
+        <div class="mixer-section">
+          <div class="mixer-title">Voice Chat Studio</div>
+          <div class="mixer-row">
+            <span>Friends Boost</span>
+            <input id="voiceVol" type="range" min="0" max="3" step="0.05" value="1.5">
+            <strong id="voiceVolVal">150%</strong>
+          </div>
+          <div class="mixer-row">
+            <span>My Mic Gain</span>
+            <input id="micGain" type="range" min="0" max="2.5" step="0.05" value="1.2">
+            <strong id="micGainVal">120%</strong>
+          </div>
+          <div class="mixer-row">
+            <span>Noise Gate</span>
+            <input id="micGate" type="range" min="0" max="40" step="1" value="8">
+            <strong id="micGateVal">8</strong>
+          </div>
+          <div class="meter-wrap">
+            <div class="meter-label"><span>Live mic level</span><span>amber line = gate</span></div>
+            <div class="mic-meter" title="Your live mic level">
+              <div id="micMeterFill" class="mic-meter-fill"></div>
+              <div id="micGateMark" class="mic-gate-mark" style="left:20%"></div>
+            </div>
+          </div>
+          <div class="mixer-row">
+            <span>Voice FX</span>
+            <select id="voiceFx" class="small-select" style="flex:1">
+              <option value="normal" selected>Normal</option>
+              <option value="radio">Walkie Radio</option>
+              <option value="deep">Deep Trailer</option>
+              <option value="bright">Chipmunk Bright</option>
+              <option value="robot">Sci-Fi Robot</option>
+            </select>
+          </div>
+          <div class="switch-grid-2">
+            <label class="switch-row compact"><input type="checkbox" id="pttMode"><span class="switch-ui"></span><span>PTT (hold V)</span></label>
+            <label class="switch-row compact"><input type="checkbox" id="optEcho" checked><span class="switch-ui"></span><span>Echo cancel</span></label>
+            <label class="switch-row compact"><input type="checkbox" id="optNoise" checked><span class="switch-ui"></span><span>Noise suppress</span></label>
+            <label class="switch-row compact"><input type="checkbox" id="optAgc"><span class="switch-ui"></span><span>Auto-gain</span></label>
+          </div>
+          <div id="perPeerVols" class="per-peer-vols"></div>
+          <button id="micTestBtn" class="small ghost" type="button">Test Mic (Self-Hear)</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Invite & QR Code Modal -->
+  <div id="inviteModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-md" role="dialog" aria-modal="true" aria-labelledby="inviteModalTitle">
+      <div class="panel-head">
+        <strong id="inviteModalTitle" style="font-size:15px">Invite friends</strong>
+        <button id="closeInviteBtn" class="small ghost" type="button">Close</button>
+      </div>
+      <div class="qr-wrap" id="inviteQrWrap"></div>
+      <p class="hint" style="text-align:center">Scan with a phone camera to join instantly.</p>
+      <div class="invite-code-box">
+        <div><span class="hint">Room code</span><div id="inviteCodeBig" class="code-big">—</div></div>
+        <button id="copyCodeBtn" class="small" type="button">Copy code</button>
+      </div>
+      <div class="input-with-action">
+        <input id="inviteUrlInput" type="text" readonly aria-label="Invite URL">
+        <button id="copyInviteBtn" class="inline-action" type="button">Copy</button>
+      </div>
+      <div class="row" style="justify-content:space-between">
+        <button id="nativeShareBtn" class="small primary" type="button" style="flex:1">Share Link</button>
+        <a id="waShareLink" class="btn-link small" target="_blank" rel="noopener noreferrer">WhatsApp</a>
+        <a id="tgShareLink" class="btn-link small" target="_blank" rel="noopener noreferrer">Telegram</a>
+      </div>
+      <p id="invitePwdNote" class="hint warn" hidden>This room is password-protected. Share the password separately.</p>
+    </div>
+  </div>
+
+  <!-- Night Recap Card Modal -->
+  <div id="recapModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-md-wide" role="dialog" aria-modal="true" aria-labelledby="recapModalTitle">
+      <div class="panel-head">
+        <strong id="recapModalTitle" style="font-size:15px">Movie Night Recap</strong>
+        <button id="closeRecapBtn" class="small ghost" type="button">Close</button>
+      </div>
+      <canvas id="recapCanvas" width="760" height="440" class="recap-canvas"></canvas>
+      <div class="row">
+        <button id="downloadRecapBtn" class="small primary" type="button" style="flex:1">Download PNG</button>
+        <button id="refreshRecapBtn" class="small ghost" type="button">Refresh</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Keyboard Shortcuts Modal -->
+  <div id="shortcutsModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-sm" role="dialog" aria-modal="true" aria-labelledby="shortcutsTitle">
+      <div class="panel-head">
+        <strong id="shortcutsTitle" style="font-size:15px">Keyboard Shortcuts</strong>
+        <button id="closeShortcutsBtn" class="small ghost" type="button">Close</button>
+      </div>
+      <div class="shortcuts-grid">
+        <div class="sc-row"><kbd>Space</kbd><span>Play / Pause</span></div>
+        <div class="sc-row"><kbd>← / →</kbd><span>Skip -10s / +10s</span></div>
+        <div class="sc-row"><kbd>M</kbd><span>Mute / Unmute</span></div>
+        <div class="sc-row"><kbd>F</kbd><span>Fullscreen</span></div>
+        <div class="sc-row"><kbd>B</kbd><span>Bookmark moment</span></div>
+        <div class="sc-row"><kbd>L</kbd><span>Toggle Lights Off</span></div>
+        <div class="sc-row"><kbd>V</kbd><span>Hold Push-to-Talk</span></div>
+        <div class="sc-row"><kbd>?</kbd><span>Show shortcuts</span></div>
+        <div class="sc-row"><kbd>Esc</kbd><span>Close dialog</span></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Feedback Modal -->
+  <div id="feedbackModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-sm" role="dialog" aria-modal="true" aria-labelledby="feedbackTitle">
+      <div class="panel-head">
+        <strong id="feedbackTitle" style="font-size:15px">Send Feedback</strong>
+        <button id="closeFeedbackBtn" class="small ghost" type="button">Close</button>
+      </div>
+      <p class="hint">Help us make Watch Party even better. Your note saves directly for the team.</p>
+      <div class="star-row" id="fbStars" aria-label="Rating">
+        <button type="button" data-star="1">★</button>
+        <button type="button" data-star="2">★</button>
+        <button type="button" data-star="3">★</button>
+        <button type="button" data-star="4">★</button>
+        <button type="button" data-star="5" class="lit">★</button>
+      </div>
+      <select id="fbCategory" class="small-select" style="width:100%;min-height:38px">
+        <option value="feature">Feature idea</option>
+        <option value="ux">Design / UX</option>
+        <option value="bug">Bug report</option>
+        <option value="other">General feedback</option>
+      </select>
+      <textarea id="fbMessage" rows="3" maxlength="800" placeholder="What worked great? What should we improve?"></textarea>
+      <button id="fbSubmitBtn" class="primary" type="button">Submit Feedback</button>
+    </div>
+  </div>
+
   <div id="audioSink" hidden></div>
   <div id="toast" role="status" aria-live="polite" hidden></div>
 
   <script src="/sync.js"></script>
+  <script src="/qr.js"></script>
+  <script src="/demo.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

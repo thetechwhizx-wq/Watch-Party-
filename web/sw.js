@@ -1,7 +1,7 @@
-// Lightweight network-first Service Worker for Watch Party PWA shell.
+// Network-first Service Worker for Watch Party v2.0 PWA shell.
 // Never caches /api/*, /health, or WebSocket upgrades.
-const CACHE = 'wp-shell-v0.9';
-const SHELL = ['/', '/styles.css', '/app.js', '/sync.js', '/manifest.json', '/icon.svg'];
+const CACHE = 'wp-shell-v2.0';
+const SHELL = ['/', '/styles.css', '/app.js', '/qr.js', '/demo.js', '/sync.js', '/lobby-bg.jpg', '/manifest.json', '/icon.svg'];
 
 self.addEventListener('install', event => {
   event.waitUntil(
@@ -26,7 +26,6 @@ self.addEventListener('fetch', event => {
   if (url.origin !== location.origin) return;
   if (url.pathname.startsWith('/api/') || url.pathname === '/health' || url.pathname === '/sw.js') return;
 
-  // Network-first so updates land immediately; fall back to cached shell when offline.
   event.respondWith(
     fetch(req)
       .then(res => {
