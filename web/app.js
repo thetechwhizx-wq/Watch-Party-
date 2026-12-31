@@ -2898,6 +2898,42 @@
     }
   })();
 
+  // ---------- v2.2 Features ----------
+
+  // Cinema frame mask (Auto / 21:9 CinemaScope / 4:3 Classic)
+  const applyFrameMask = () => {
+    const val = $('picMask')?.value || 'auto';
+    $('screenWrap').classList.toggle('mask-scope', val === 'scope');
+    $('screenWrap').classList.toggle('mask-classic', val === 'classic');
+  };
+  if ($('picMask')) $('picMask').onchange = applyFrameMask;
+  const origPicReset = $('picResetBtn').onclick;
+  $('picResetBtn').onclick = () => { origPicReset?.(); if ($('picMask')) $('picMask').value = 'auto'; applyFrameMask(); };
+
+  // Chat message filter (All / Messages / Polls / Timestamps)
+  if ($('chatFilterSel')) {
+    $('chatFilterSel').onchange = () => { $('log').dataset.filter = $('chatFilterSel').value; };
+  }
+
+  // Poll the room straight from Shared Watchlist
+  if ($('wlPollBtn')) {
+    $('wlPollBtn').onclick = () => {
+      const unwatched = watchlist.filter(w => !w.watched).slice(0, 4);
+      if (unwatched.length < 2) return toast('Add at least 2 unwatched movies to poll the room.');
+      send({ t: 'poll-create', question: 'What should we watch?', options: unwatched.map(w => w.title) });
+      switchTab('chat');
+      toast('Posted watchlist poll in Chat!');
+    };
+  }
+
+  // Keep Host Locked indicator & Watchlist Poll button updated
+  const origRenderPeers = renderPeers;
+  const syncLockBadge = () => {
+    if ($('hostLockPill')) $('hostLockPill').hidden = !(roomSettings.lockControls && !isHost);
+    if ($('wlPollBtn')) $('wlPollBtn').hidden = watchlist.filter(w => !w.watched).length < 2;
+  };
+  setInterval(syncLockBadge, 1200);
+
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && player && Number.isFinite(player.currentTime)) saveProgress(player.currentTime, true);
     if (!document.hidden && !$('room').hidden) {

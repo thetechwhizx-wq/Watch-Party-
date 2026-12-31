@@ -311,10 +311,15 @@
                       <div class="mixer-row"><span>Contrast</span><input id="picContrast" type="range" min="0.6" max="1.6" step="0.05" value="1"><strong id="picContrastVal">100%</strong></div>
                       <div class="mixer-row"><span>Saturation</span><input id="picSat" type="range" min="0" max="1.8" step="0.05" value="1"><strong id="picSatVal">100%</strong></div>
                       <div class="mixer-row"><span>Warmth</span><input id="picWarm" type="range" min="0" max="0.45" step="0.05" value="0"><strong id="picWarmVal">0%</strong></div>
-                      <div class="row" style="justify-content:space-between;margin-top:4px">
+                      <div class="row" style="justify-content:space-between;margin-top:4px;gap:6px">
                         <select id="picFit" class="small-select" title="Video aspect fit">
                           <option value="contain" selected>Fit (Full)</option>
                           <option value="cover">Fill (Crop)</option>
+                        </select>
+                        <select id="picMask" class="small-select" title="Cinema frame mask">
+                          <option value="auto" selected>Frame: Auto</option>
+                          <option value="scope">Frame: 21:9</option>
+                          <option value="classic">Frame: 4:3</option>
                         </select>
                         <button id="picResetBtn" class="small ghost" type="button">Reset</button>
                       </div>
@@ -419,6 +424,7 @@
         <div class="dock-bar">
           <div class="dock-group dock-left">
             <span id="fileInfo" class="now-playing-text">No video selected</span>
+            <span id="hostLockPill" class="status-pill warn" hidden title="Only the host can pause, skip, or change video">Host locked</span>
             <label class="file-btn small-chip" id="subBtnWrap" hidden>
               + Subtitles
               <input type="file" id="subFile" accept=".srt,.vtt,text/vtt" hidden>
@@ -524,7 +530,15 @@
 
           <div class="pane-toolbar">
             <span class="pane-label">Live chat</span>
-            <button id="clearChatBtn" class="kick-btn" type="button" hidden title="Clear room chat (host)">Clear</button>
+            <div class="row" style="gap:4px">
+              <select id="chatFilterSel" class="small-select" style="min-height:24px;font-size:11px;padding:0 5px" aria-label="Filter chat">
+                <option value="all" selected>All</option>
+                <option value="chat">Messages</option>
+                <option value="polls">Polls</option>
+                <option value="ts">Timestamps</option>
+              </select>
+              <button id="clearChatBtn" class="kick-btn" type="button" hidden title="Clear room chat (host)">Clear</button>
+            </div>
           </div>
 
           <div id="log" class="chat-log"></div>
@@ -594,6 +608,7 @@
             <div class="rail-section">
               <div class="pane-toolbar">
                 <span class="pane-label">Shared Watchlist</span>
+                <button id="wlPollBtn" class="small ghost" type="button" hidden title="Create a poll from unwatched watchlist titles">Poll room</button>
               </div>
               <div class="row" style="gap:6px">
                 <input id="wlTitle" type="text" placeholder="Movie/show title or URL">

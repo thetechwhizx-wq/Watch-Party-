@@ -192,13 +192,13 @@ async function testServer() {
     // HTTP & static routes (v2.0 assets included)
     const health = await httpGet(port, '/health');
     assert.strictEqual(health.status, 200);
-    assert.strictEqual(JSON.parse(health.body).version, '2.1.0');
+    assert.strictEqual(JSON.parse(health.body).version, '2.2.0');
 
     const iceRes = await httpGet(port, '/api/ice');
     assert.strictEqual(iceRes.status, 200);
     assert.ok(Array.isArray(JSON.parse(iceRes.body).iceServers));
 
-    for (const p of ['/', '/styles.css', '/app.js', '/qr.js', '/demo.js', '/lobby-bg.jpg', '/sync.js', '/manifest.json', '/sw.js', '/icon.svg']) {
+    for (const p of ['/', '/feedback', '/styles.css', '/app.js', '/qr.js', '/demo.js', '/lobby-bg.jpg', '/sync.js', '/manifest.json', '/sw.js', '/icon.svg']) {
       const r = await httpGet(port, p);
       assert.strictEqual(r.status, 200, `Expected 200 for ${p}`);
       assert.strictEqual(r.headers['x-content-type-options'], 'nosniff');

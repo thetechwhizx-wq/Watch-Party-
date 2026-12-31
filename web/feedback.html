@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en" data-theme="obsidian">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Feedback Insights — Watch Party</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+  <style>
+    body { overflow-y: auto; padding: 24px clamp(16px, 4vw, 48px) 60px; }
+    .fb-shell { max-width: 980px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+    .fb-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding-bottom: 16px; border-bottom: 1px solid var(--border); }
+    .fb-head h1 { margin: 0; font-size: 24px; font-weight: 800; letter-spacing: -0.025em; }
+    .fb-head p { margin: 3px 0 0; font-size: 13px; color: var(--muted); }
+    .fb-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+    .fb-stat { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; display: flex; flex-direction: column; gap: 4px; }
+    .fb-stat span { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.055em; color: var(--muted); }
+    .fb-stat strong { font-size: 28px; font-weight: 800; color: var(--accent); font-family: var(--font-mono); }
+    .fb-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+    .cat-bars { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+    .cat-bar { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+    .cat-bar-top { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; }
+    .cat-track { height: 6px; background: var(--surface-3); border-radius: 999px; overflow: hidden; }
+    .cat-fill { height: 100%; background: var(--accent); border-radius: 999px; }
+    .fb-controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .fb-list { display: flex; flex-direction: column; gap: 8px; }
+    .fb-item { background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 5px; }
+    .fb-item-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .fb-stars { color: var(--accent); font-size: 13px; letter-spacing: 1px; }
+    .fb-cat { font-size: 10.5px; font-weight: 700; text-transform: uppercase; padding: 2px 7px; border-radius: 999px; background: var(--surface-3); color: var(--text-soft); }
+    .fb-meta { font: 500 11px var(--font-mono); color: var(--muted); }
+    .fb-msg { margin: 0; font-size: 13.5px; color: var(--text); line-height: 1.48; }
+    @media (max-width: 720px) {
+      .fb-stats, .cat-bars { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+  </style>
+</head>
+<body>
+  <main class="fb-shell">
+    <header class="fb-head">
+      <div>
+        <h1>Feedback Insights</h1>
+        <p>Ratings and notes submitted by Watch Party users.</p>
+      </div>
+      <div class="row">
+        <a href="/" class="btn-link small ghost">← Back to App</a>
+        <button id="refreshBtn" class="small" type="button">Refresh</button>
+        <a id="csvBtn" class="btn-link small primary" href="/api/feedback?format=csv">Export CSV</a>
+      </div>
+    </header>
+
+    <section id="authBar" class="fb-card" hidden>
+      <div class="pane-label">Access Token</div>
+      <p class="hint">This server requires <code>FEEDBACK_TOKEN</code> (or localhost access) to view submitted feedback.</p>
+      <div class="row">
+        <input id="tokInput" type="password" placeholder="Enter FEEDBACK_TOKEN" style="flex:1">
+        <button id="tokLoadBtn" class="small primary" type="button">Load Feedback</button>
+      </div>
+    </section>
+
+    <section class="fb-stats" aria-label="Feedback summary metrics">
+      <div class="fb-stat"><span>Total Entries</span><strong id="stTotal">0</strong></div>
+      <div class="fb-stat"><span>Average Rating</span><strong id="stAvg">—</strong></div>
+      <div class="fb-stat"><span>Feature Ideas</span><strong id="stFeat">0</strong></div>
+      <div class="fb-stat"><span>Bug Reports</span><strong id="stBug">0</strong></div>
+    </section>
+
+    <section class="fb-card">
+      <div class="pane-label">Category Breakdown</div>
+      <div class="cat-bars" id="catBars"></div>
+    </section>
+
+    <section class="fb-card">
+      <div class="panel-head">
+        <span class="pane-label">Latest Submissions</span>
+        <div class="fb-controls">
+          <select id="catFilter" class="small-select" aria-label="Filter by category">
+            <option value="">All categories</option>
+            <option value="feature">Feature ideas</option>
+            <option value="ux">Design / UX</option>
+            <option value="bug">Bug reports</option>
+            <option value="other">Other</option>
+          </select>
+          <input id="searchBox" type="text" placeholder="Search comments…" style="min-height:31px;font-size:12px">
+        </div>
+      </div>
+      <div id="fbList" class="fb-list"></div>
+      <p id="fbEmpty" class="empty-mini" hidden>No feedback matches this filter yet.</p>
+    </section>
+  </main>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    let allEntries = [];
+    let currentToken = '';
+
+    function render() {
+      const cat = $('catFilter').value;
+      const q = $('searchBox').value.trim().toLowerCase();
+      const filtered = allEntries.filter(e =>
+        (!cat || e.category === cat) &&
+        (!q || (e.message || '').toLowerCase().includes(q) || (e.name || '').toLowerCase().includes(q) || (e.room || '').toLowerCase().includes(q))
+      );
+      const list = $('fbList');
+      list.replaceChildren();
+      $('fbEmpty').hidden = filtered.length > 0;
+      for (const e of filtered) {
+        const card = document.createElement('article'); card.className = 'fb-item';
+        const top = document.createElement('div'); top.className = 'fb-item-top';
+        const left = document.createElement('div'); left.className = 'row'; left.style.gap = '8px';
+        const stars = document.createElement('span'); stars.className = 'fb-stars';
+        const r = Math.max(0, Math.min(5, Number(e.rating) || 0));
+        stars.textContent = '★'.repeat(r) + '☆'.repeat(5 - r);
+        const badge = document.createElement('span'); badge.className = 'fb-cat'; badge.textContent = e.category || 'other';
+        const who = document.createElement('strong'); who.style.fontSize = '12.5px'; who.textContent = e.name || 'Anonymous';
+        left.append(stars, badge, who);
+        const meta = document.createElement('span'); meta.className = 'fb-meta';
+        const dt = e.at ? new Date(e.at).toLocaleString() : '';
+        meta.textContent = [e.room ? `room:${e.room}` : '', dt].filter(Boolean).join(' · ');
+        top.append(left, meta);
+        const msg = document.createElement('p'); msg.className = 'fb-msg'; msg.textContent = e.message || '(rating only)';
+        card.append(top, msg);
+        list.append(card);
+      }
+    }
+
+    async function load() {
+      const qs = currentToken ? `?token=${encodeURIComponent(currentToken)}` : '';
+      $('csvBtn').href = `/api/feedback?format=csv${currentToken ? `&token=${encodeURIComponent(currentToken)}` : ''}`;
+      try {
+        const res = await fetch(`/api/feedback${qs}`, { cache: 'no-store' });
+        if (res.status === 403) { $('authBar').hidden = false; return; }
+        $('authBar').hidden = true;
+        const d = await res.json();
+        allEntries = Array.isArray(d.entries) ? d.entries : [];
+        $('stTotal').textContent = String(d.count || 0);
+        $('stAvg').textContent = d.avgRating ? `${Number(d.avgRating).toFixed(1)}★` : '—';
+        const bc = d.byCategory || {};
+        $('stFeat').textContent = String(bc.feature || 0);
+        $('stBug').textContent = String(bc.bug || 0);
+
+        const bars = $('catBars'); bars.replaceChildren();
+        const max = Math.max(1, d.count || 1);
+        for (const [k, label] of [['feature', 'Features'], ['ux', 'Design / UX'], ['bug', 'Bugs'], ['other', 'Other']]) {
+          const val = bc[k] || 0;
+          const wrap = document.createElement('div'); wrap.className = 'cat-bar';
+          const top = document.createElement('div'); top.className = 'cat-bar-top';
+          const l = document.createElement('span'); l.textContent = label;
+          const n = document.createElement('span'); n.textContent = String(val);
+          top.append(l, n);
+          const tr = document.createElement('div'); tr.className = 'cat-track';
+          const fl = document.createElement('div'); fl.className = 'cat-fill'; fl.style.width = `${Math.round((val / max) * 100)}%`;
+          tr.append(fl); wrap.append(top, tr); bars.append(wrap);
+        }
+        render();
+      } catch {
+        $('fbEmpty').hidden = false;
+        $('fbEmpty').textContent = 'Could not load feedback data.';
+      }
+    }
+
+    $('refreshBtn').onclick = load;
+    $('catFilter').onchange = render;
+    $('searchBox').oninput = render;
+    $('tokLoadBtn').onclick = () => { currentToken = $('tokInput').value.trim(); load(); };
+    load();
+  </script>
+</body>
+</html>
