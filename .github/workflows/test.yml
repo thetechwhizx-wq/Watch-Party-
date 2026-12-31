@@ -33,5 +33,5 @@ jobs:
           node --check web/sw.js
           node --check android/app/src/main/assets/agent.js
 
-      - name: Run smoke tests
-        run: npm test
+      - name: Run smoke & integration tests
+        run: npm run test:all

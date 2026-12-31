@@ -2927,7 +2927,6 @@
   }
 
   // Keep Host Locked indicator & Watchlist Poll button updated
-  const origRenderPeers = renderPeers;
   const syncLockBadge = () => {
     if ($('hostLockPill')) $('hostLockPill').hidden = !(roomSettings.lockControls && !isHost);
     if ($('wlPollBtn')) $('wlPollBtn').hidden = watchlist.filter(w => !w.watched).length < 2;

@@ -1,0 +1,200 @@
+const assert = require('assert');
+const http = require('http');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawn } = require('child_process');
+const WebSocket = require('ws');
+
+const ROOT = path.resolve(__dirname, '..');
+
+function httpGet(port, reqPath, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.get({ host: '127.0.0.1', port, path: reqPath, headers }, res => {
+      let data = '';
+      res.on('data', c => { data += c; });
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
+    });
+    req.on('error', reject);
+  });
+}
+
+function connectWs(port) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    const queue = [];
+    const waiters = [];
+    ws.on('message', raw => {
+      const msg = JSON.parse(raw);
+      const idx = waiters.findIndex(w => w.pred(msg));
+      if (idx >= 0) {
+        const w = waiters.splice(idx, 1)[0];
+        clearTimeout(w.timer);
+        w.resolve(msg);
+      } else queue.push(msg);
+    });
+    ws.next = (pred, timeoutMs = 5000) => {
+      const idx = queue.findIndex(pred);
+      if (idx >= 0) return Promise.resolve(queue.splice(idx, 1)[0]);
+      return new Promise((res, rej) => {
+        const timer = setTimeout(() => rej(new Error(`Timeout waiting for ${pred}`)), timeoutMs);
+        waiters.push({ pred, resolve: res, timer });
+      });
+    };
+    ws.sendJson = obj => ws.send(JSON.stringify(obj));
+    ws.on('open', () => resolve(ws));
+    ws.on('error', reject);
+  });
+}
+
+function startServer(port, extraEnv = {}) {
+  const child = spawn(process.execPath, [path.join(ROOT, 'server/index.js')], {
+    env: { ...process.env, PORT: String(port), ...extraEnv },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  return new Promise((resolve, reject) => {
+    let stderr = '';
+    child.stderr.on('data', d => { stderr += String(d); });
+    const timer = setTimeout(() => reject(new Error(`Server start timeout: ${stderr}`)), 15000);
+    child.stdout.on('data', d => {
+      if (String(d).includes(String(port))) { clearTimeout(timer); resolve(child); }
+    });
+    child.on('exit', code => { clearTimeout(timer); reject(new Error(`Server exited ${code}: ${stderr}`)); });
+  });
+}
+
+async function testFeedbackTokenAuth() {
+  const port = 3461;
+  const child = await startServer(port, { DISABLE_PERSISTENCE: '1', FEEDBACK_TOKEN: 'topsecret123' });
+  try {
+    const noTok = await httpGet(port, '/api/feedback');
+    assert.strictEqual(noTok.status, 403, 'GET /api/feedback without token must be 403 when FEEDBACK_TOKEN is set');
+    const badTok = await httpGet(port, '/api/feedback?token=wrong');
+    assert.strictEqual(badTok.status, 403, 'GET /api/feedback with wrong token must be 403');
+    const okBearer = await httpGet(port, '/api/feedback', { Authorization: 'Bearer topsecret123' });
+    assert.strictEqual(okBearer.status, 200, 'GET /api/feedback with valid Bearer token must succeed');
+    const okQuery = await httpGet(port, '/api/feedback?token=topsecret123');
+    assert.strictEqual(okQuery.status, 200, 'GET /api/feedback with valid query token must succeed');
+    console.log('PASS: FEEDBACK_TOKEN auth guard checks');
+  } finally {
+    child.kill();
+  }
+}
+
+async function testFiveUserRoomStress() {
+  const port = 3462;
+  const child = await startServer(port, { DISABLE_PERSISTENCE: '1' });
+  try {
+    const names = ['Maya', 'Leo', 'Sam', 'Aria', 'Dev'];
+    const clients = await Promise.all(names.map(() => connectWs(port)));
+    const welcomes = [];
+    for (let i = 0; i < clients.length; i++) {
+      clients[i].sendJson({ t: 'join', room: 'party-5', name: names[i], kind: 'web', clientId: `cid-${i}`, avatar: '🍿' });
+      welcomes.push(await clients[i].next(m => m.t === 'welcome'));
+    }
+    assert.strictEqual(welcomes[4].peers.length, 5, 'All 5 users should be connected');
+
+    // Parallel chat + reactions + hand raise + bingo
+    clients[0].sendJson({ t: 'room-settings', isPublic: true, title: 'Big 5-Friend Marathon' });
+    await clients[4].next(m => m.t === 'peers' && m.settings?.title === 'Big 5-Friend Marathon');
+
+    clients[1].sendJson({ t: 'hand-raise', raised: true });
+    await clients[0].next(m => m.t === 'peers' && m.peers.some(p => p.name === 'Leo' && p.handRaised));
+
+    clients[2].sendJson({ t: 'poll-create', question: 'Best genre?', options: ['Sci-Fi', 'Horror', 'Comedy'] });
+    const poll = await clients[0].next(m => m.t === 'poll');
+    for (let i = 0; i < 5; i++) {
+      clients[i].sendJson({ t: 'poll-vote', pollId: poll.poll.id, optionIdx: i % 3 });
+      clients[i].sendJson({ t: 'reaction-burst', emoji: '🔥', time: 10 + i * 5 });
+      clients[i].sendJson({ t: 'chat', text: `Hello from ${names[i]}!` });
+    }
+    await clients[0].next(m => m.t === 'poll' && m.poll.options.reduce((s, o) => s + o.votes.length, 0) === 5);
+
+    // Wait briefly for stats accumulation
+    await new Promise(r => setTimeout(r, 120));
+    clients[0].sendJson({ t: 'stats-get' });
+    const stats = await clients[0].next(m => m.t === 'stats');
+    assert.strictEqual(stats.stats.peakPeers, 5, 'peakPeers should track all 5 users');
+    assert.ok(stats.stats.messagesSent >= 5, 'messagesSent should count all 5 messages');
+    assert.ok(stats.stats.reactionsSent >= 5, 'reactionsSent should count all 5 bursts');
+
+    // Public directory shows 5 live peers
+    const pub = JSON.parse((await httpGet(port, '/api/rooms')).body).rooms;
+    assert.strictEqual(pub.length, 1);
+    assert.strictEqual(pub[0].peers, 5);
+
+    // Host transfer + disconnect
+    clients[0].sendJson({ t: 'transfer-host', targetId: welcomes[3].id });
+    await clients[3].next(m => m.t === 'peers' && m.settings?.hostId === welcomes[3].id);
+
+    for (const c of clients) c.close();
+    console.log('PASS: 5-user concurrent room stress test');
+  } finally {
+    child.kill();
+  }
+}
+
+async function testPersistenceAcrossRestart() {
+  const port = 3463;
+  const dataFile = path.join(ROOT, 'data/rooms.json');
+  const hadExisting = fs.existsSync(dataFile);
+  const backup = hadExisting ? fs.readFileSync(dataFile, 'utf8') : null;
+  const testCode = `persist-check-${Date.now()}`;
+
+  try {
+    const child1 = await startServer(port);
+    const c1 = await connectWs(port);
+    c1.sendJson({ t: 'join', room: testCode, name: 'Keeper', initialTitle: 'Persisted Theater' });
+    await c1.next(m => m.t === 'welcome');
+    c1.sendJson({ t: 'room-settings', isPublic: true, lockControls: true, autoPauseBuffer: true, theme: 'sepia', password: 'pw123' });
+    c1.sendJson({ t: 'watchlist-add', title: 'Blade Runner 2049' });
+    c1.sendJson({ t: 'bookmark-add', time: 185, note: 'Neon city reveal', emoji: '🔖' });
+    c1.sendJson({ t: 'bingo-pack', pack: 'romcom' });
+    c1.sendJson({ t: 'bingo-toggle', idx: 2 });
+    c1.sendJson({ t: 'night-bump' });
+    await c1.next(m => m.t === 'nights' && m.nights === 2);
+    c1.close();
+    // Wait for graceful SIGTERM flush
+    await new Promise(resolve => { child1.on('exit', resolve); child1.kill('SIGTERM'); });
+
+    // Restart fresh server process and rejoin with password
+    const child2 = await startServer(port);
+    try {
+      const bad = await connectWs(port);
+      bad.sendJson({ t: 'join', room: testCode, name: 'Wrong', password: 'nope' });
+      const err = await bad.next(m => m.t === 'join-error');
+      assert.ok(err.message.includes('password'), 'Hashed password must survive server restart');
+      bad.close();
+
+      const good = await connectWs(port);
+      good.sendJson({ t: 'join', room: testCode, name: 'Keeper', password: 'pw123' });
+      const wel = await good.next(m => m.t === 'welcome');
+      assert.strictEqual(wel.settings.title, 'Persisted Theater');
+      assert.strictEqual(wel.settings.theme, 'sepia');
+      assert.strictEqual(wel.settings.lockControls, true);
+      assert.strictEqual(wel.settings.autoPauseBuffer, true);
+      assert.strictEqual(wel.settings.isPublic, true);
+      assert.strictEqual(wel.watchlist[0].title, 'Blade Runner 2049');
+      assert.strictEqual(wel.bookmarks[0].note, 'Neon city reveal');
+      assert.strictEqual(wel.bingoPack, 'romcom');
+      assert.strictEqual(wel.bingo[2], true);
+      assert.strictEqual(wel.nights, 2);
+      good.close();
+      console.log('PASS: full room state & scrypt password persistence across restart');
+    } finally {
+      child2.kill('SIGTERM');
+    }
+  } finally {
+    if (hadExisting && backup !== null) fs.writeFileSync(dataFile, backup, 'utf8');
+    else if (fs.existsSync(dataFile)) fs.unlinkSync(dataFile);
+  }
+}
+
+(async () => {
+  await testFeedbackTokenAuth();
+  await testFiveUserRoomStress();
+  await testPersistenceAcrossRestart();
+})().catch(err => {
+  console.error('INTEGRATION TEST FAILED:', err);
+  process.exit(1);
+});
