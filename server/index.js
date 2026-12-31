@@ -11,7 +11,7 @@ const DATA_DIR = path.join(ROOT_DIR, 'data');
 const STORE_FILE = path.join(DATA_DIR, 'rooms.json');
 const FEEDBACK_FILE = path.join(DATA_DIR, 'feedback.jsonl');
 const PERSIST_ENABLED = process.env.DISABLE_PERSISTENCE !== '1';
-const APP_VERSION = '2.0.0';
+const APP_VERSION = '2.1.0';
 
 // Explicit allowlist of static files served by the HTTP server.
 const STATIC_FILES = new Map([
@@ -87,6 +87,7 @@ function serializeRoomForStore(r) {
     theme: VALID_THEMES.has(r.theme) ? r.theme : 'obsidian',
     lockControls: !!r.lockControls,
     autoPauseBuffer: !!r.autoPauseBuffer,
+    isPublic: !!r.isPublic,
     passwordHash: r.passwordHash || '',
     queue: r.queue.slice(0, 30),
     watchlist: r.watchlist.slice(0, 50),
@@ -200,6 +201,7 @@ function roomPeersSummary(room) {
     status: p.status || 'none',
     isHost: p.id === room.hostId,
     ready: !!p.ready,
+    handRaised: !!p.handRaised,
     inVoice: !!p.inVoice,
     muted: !!p.muted,
     headphones: !!p.headphones,
@@ -215,6 +217,7 @@ function roomSettingsSummary(room) {
     theme: VALID_THEMES.has(room.theme) ? room.theme : 'obsidian',
     lockControls: !!room.lockControls,
     autoPauseBuffer: !!room.autoPauseBuffer,
+    isPublic: !!room.isPublic,
     hasPassword: !!room.passwordHash
   };
 }
@@ -263,6 +266,7 @@ function getOrCreateRoom(code) {
       passwordHash: typeof saved.passwordHash === 'string' ? saved.passwordHash : '',
       lockControls: !!saved.lockControls,
       autoPauseBuffer: !!saved.autoPauseBuffer,
+      isPublic: !!saved.isPublic,
       peers: new Map(),
       state: null,
       video: null,
@@ -556,6 +560,64 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  if (pathname === '/api/rooms' && req.method === 'GET') {
+    const publicRooms = [];
+    for (const r of rooms.values()) {
+      if (!r.isPublic || r.passwordHash || r.peers.size === 0) continue;
+      const videoTitle = r.stream?.title || r.videoMeta?.title || (r.video ? 'Shared video' : '');
+      publicRooms.push({
+        room: r.code,
+        title: r.title || `Room ${r.code}`,
+        theme: r.theme || 'obsidian',
+        peers: r.peers.size,
+        videoTitle,
+        nights: r.nights || 1
+      });
+    }
+    publicRooms.sort((a, b) => b.peers - a.peers);
+    res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify({ rooms: publicRooms.slice(0, 20) }));
+  }
+
+  if (pathname === '/api/feedback' && req.method === 'GET') {
+    const ip = req.socket?.remoteAddress || '';
+    const isLocal = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+    const token = process.env.FEEDBACK_TOKEN || '';
+    const authHeader = req.headers.authorization || '';
+    const queryTok = reqUrl.searchParams.get('token') || '';
+    const tokOk = token && (authHeader === `Bearer ${token}` || queryTok === token);
+    if (!tokOk && !(isLocal && !token)) {
+      res.writeHead(403, { ...SEC_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'Feedback summary requires localhost or FEEDBACK_TOKEN.' }));
+    }
+    let entries = [];
+    try {
+      if (fs.existsSync(FEEDBACK_FILE)) {
+        const lines = fs.readFileSync(FEEDBACK_FILE, 'utf8').split('\n').filter(Boolean);
+        entries = lines.map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+      }
+    } catch {}
+    if (reqUrl.searchParams.get('format') === 'csv') {
+      const esc = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+      const csv = ['at,rating,category,room,name,message', ...entries.map(e => [e.at, e.rating, e.category, e.room, e.name, e.message].map(esc).join(','))].join('\n');
+      res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="watchparty-feedback.csv"' });
+      return res.end(csv);
+    }
+    const byCategory = {};
+    let sum = 0, rated = 0;
+    for (const e of entries) {
+      byCategory[e.category || 'other'] = (byCategory[e.category || 'other'] || 0) + 1;
+      if (Number(e.rating) > 0) { sum += Number(e.rating); rated++; }
+    }
+    res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify({
+      count: entries.length,
+      avgRating: rated ? Math.round((sum / rated) * 100) / 100 : 0,
+      byCategory,
+      entries: entries.slice(-50).reverse()
+    }));
+  }
+
   if (pathname === '/health') {
     let totalPeers = 0;
     for (const r of rooms.values()) totalPeers += r.peers.size;
@@ -790,6 +852,7 @@ wss.on('connection', ws => {
       if (room.hostId !== peerId) return;
       if (typeof message.lockControls === 'boolean') room.lockControls = message.lockControls;
       if (typeof message.autoPauseBuffer === 'boolean') room.autoPauseBuffer = message.autoPauseBuffer;
+      if (typeof message.isPublic === 'boolean') room.isPublic = message.isPublic;
       if (typeof message.password === 'string') {
         const trimmed = clean(message.password, 64);
         room.passwordHash = trimmed ? hashPassword(trimmed) : '';
@@ -799,6 +862,15 @@ wss.on('connection', ws => {
       scheduleSave();
       broadcastPeers(room);
       broadcast(room, { t: 'chat', name: '•', system: true, text: `Room settings updated by ${peer.name}.` });
+      return;
+    }
+
+    if (type === 'hand-raise') {
+      peer.handRaised = !!message.raised;
+      broadcastPeers(room);
+      if (peer.handRaised) {
+        broadcast(room, { t: 'chat', name: '•', system: true, text: `${peer.name} raised their hand` });
+      }
       return;
     }
 

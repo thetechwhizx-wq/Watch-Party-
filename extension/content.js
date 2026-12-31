@@ -70,17 +70,45 @@
     overlayText = document.createElement('span');
     overlayText.textContent = 'Watch Party: Connecting…';
 
+    const reactWrap = document.createElement('span');
+    reactWrap.style.cssText = 'display:inline-flex;gap:3px;margin-left:2px;';
+    for (const em of ['😂', '🔥', '❤️']) {
+      const rb = document.createElement('button');
+      rb.textContent = em;
+      rb.title = `Send ${em} reaction`;
+      rb.style.cssText = 'border:0;background:rgba(255,255,255,0.08);border-radius:999px;font-size:12px;line-height:1;cursor:pointer;padding:3px 5px;';
+      rb.onclick = () => {
+        if (port && !stopped) {
+          try { port.postMessage({ t: 'reaction-burst', emoji: em, time: activeVideo?.currentTime || 0 }); } catch {}
+        }
+      };
+      reactWrap.append(rb);
+    }
+
+    const resyncBtn = document.createElement('button');
+    resyncBtn.textContent = '↻';
+    resyncBtn.title = 'Re-sync now (Alt+Shift+S)';
+    resyncBtn.style.cssText = 'border:0;background:transparent;color:#f5c451;font-size:14px;line-height:1;cursor:pointer;padding:0 3px;';
+    resyncBtn.onclick = () => sync?.resync();
+
     const closeBtn = document.createElement('button');
     closeBtn.textContent = '×';
     closeBtn.title = 'Disconnect Watch Party';
     closeBtn.style.cssText = 'border:0;background:transparent;color:#98a2b7;font-size:16px;line-height:1;cursor:pointer;padding:0 2px;';
     closeBtn.onclick = () => disconnect();
 
-    pill.append(dot, overlayText, closeBtn);
+    pill.append(dot, overlayText, reactWrap, resyncBtn, closeBtn);
     shadow.append(pill);
     overlayHost._dot = dot;
     document.documentElement.append(overlayHost);
   }
+
+  document.addEventListener('keydown', e => {
+    if (!stopped && e.altKey && e.shiftKey && e.key.toLowerCase() === 's') {
+      sync?.resync();
+      setOverlay(`Re-synced (${activeCfg?.room || ''})`, '#2dd4a0');
+    }
+  });
 
   function setOverlay(text, color = '#3dd68c') {
     if (!overlayHost || !overlayHost.isConnected) ensureOverlay();

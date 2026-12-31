@@ -456,13 +456,61 @@
     toast('Playing interactive Demo Reel — try Reacting, Bookmarking, or Tune!');
   }
 
-  // ---------- Resume Progress Persistence ----------
+  // ---------- Resume Progress & Continue Watching Library ----------
+  const HIST_KEY = 'wp_history_v2';
+  function loadWatchHistory() {
+    try { const arr = JSON.parse(safeGet(localStorage, HIST_KEY) || '[]'); return Array.isArray(arr) ? arr : []; } catch { return []; }
+  }
+  function saveWatchHistory(entry) {
+    if (!entry?.key) return;
+    const list = loadWatchHistory().filter(x => x.key !== entry.key);
+    list.unshift({ ...entry, at: Date.now() });
+    safeSet(localStorage, HIST_KEY, JSON.stringify(list.slice(0, 8)));
+    renderWatchHistory();
+  }
+  function renderWatchHistory() {
+    const sec = $('historySection'); const box = $('historyList');
+    if (!sec || !box) return;
+    const list = loadWatchHistory();
+    sec.hidden = !list.length;
+    box.replaceChildren();
+    for (const h of list) {
+      const row = document.createElement('div'); row.className = 'media-item';
+      const meta = document.createElement('div'); meta.className = 'media-meta';
+      const t = document.createElement('div'); t.className = 'media-title'; t.textContent = h.title || h.key;
+      const pct = h.duration > 0 ? Math.min(100, Math.round((h.time / h.duration) * 100)) : 0;
+      const sub = document.createElement('div'); sub.className = 'media-sub';
+      sub.textContent = `${fmtTime(h.time)}${h.duration > 0 ? ` / ${fmtTime(h.duration)} (${pct}%)` : ''}`;
+      meta.append(t, sub);
+      if (pct > 0) {
+        const bar = document.createElement('div'); bar.className = 'hist-bar';
+        const fill = document.createElement('span'); fill.style.width = `${pct}%`; bar.append(fill); meta.append(bar);
+      }
+      if (h.url) {
+        const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'kick-btn'; btn.textContent = '▶';
+        btn.title = 'Resume video';
+        btn.onclick = () => send({ t: 'video', url: h.url, meta: { title: h.title } });
+        row.append(meta, btn);
+      } else {
+        row.append(meta);
+      }
+      box.append(row);
+    }
+  }
   function saveProgress(time, force = false) {
-    if (!currentMediaKey || !Number.isFinite(time) || time < 15) return;
+    if (!currentMediaKey || !Number.isFinite(time) || time < 10) return;
     const now = Date.now();
     if (!force && now - lastSavedProgressAt < 5000) return;
     lastSavedProgressAt = now;
-    safeSet(localStorage, `wp_prog_${currentMediaKey}`, String(Math.round(time)));
+    safeSet(localStorage, `wp_prog_${currentMediaKey}`, String(Math.floor(time)));
+    const title = $('fileInfo')?.textContent || currentMediaKey;
+    saveWatchHistory({
+      key: currentMediaKey,
+      title: title === 'No video selected' ? currentMediaKey : title,
+      url: mode === 'link' && sharedUrl ? sharedUrl : '',
+      time: Math.floor(time),
+      duration: Math.floor(currentVideoDuration() || 0)
+    });
   }
   function checkResumeBanner(key, videoEl) {
     const saved = Number(safeGet(localStorage, `wp_prog_${key}`));
@@ -474,7 +522,8 @@
     } else banner.hidden = true;
   }
 
-  // ---------- Subtitles ----------
+  // ---------- Subtitles & Searchable Dialogue Cue Browser ----------
+  let parsedSubCues = [];
   const srtToVtt = raw => {
     const cleaned = String(raw || '').replace(/^\uFEFF/, '').replace(/\r\n|\r/g, '\n').trim();
     if (/^WEBVTT/i.test(cleaned)) return cleaned + '\n';
@@ -490,11 +539,49 @@
     };
     return String(vtt || '').replace(/(\d{1,2}):(\d{2}):(\d{2})\.(\d{3})/g, (_, h, m, s, ms) => fmt(toMs(h, m, s, ms) + offsetSec * 1000));
   }
+  function parseVttCues(vtt) {
+    const cues = [];
+    const blocks = String(vtt || '').replace(/\r\n|\r/g, '\n').split(/\n{2,}/);
+    const tsRe = /(\d{1,2}):(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[.,](\d{3})/;
+    for (const blk of blocks) {
+      const lines = blk.trim().split('\n');
+      const idx = lines.findIndex(l => tsRe.test(l));
+      if (idx < 0) continue;
+      const m = lines[idx].match(tsRe);
+      if (!m) continue;
+      const start = +m[1] * 3600 + +m[2] * 60 + +m[3] + (+m[4] / 1000);
+      const text = lines.slice(idx + 1).join(' ').replace(/<[^>]+>/g, '').trim();
+      if (text) cues.push({ start, text });
+    }
+    return cues;
+  }
+  function renderSubCues() {
+    const sec = $('subCueSection'); const list = $('subCueList');
+    if (!sec || !list) return;
+    if (!parsedSubCues.length) { sec.hidden = true; return; }
+    sec.hidden = false;
+    const q = ($('subCueSearch')?.value || '').trim().toLowerCase();
+    const filtered = q ? parsedSubCues.filter(c => c.text.toLowerCase().includes(q)) : parsedSubCues;
+    $('subCueCount').textContent = String(filtered.length);
+    list.replaceChildren();
+    for (const cue of filtered.slice(0, 40)) {
+      const row = document.createElement('div'); row.className = 'media-item cue-item';
+      const ts = document.createElement('span'); ts.className = 'ts-chip'; ts.textContent = fmtTime(cue.start);
+      const txt = document.createElement('span'); txt.className = 'media-title'; txt.textContent = cue.text;
+      row.append(ts, txt);
+      row.onclick = () => jumpToTimestamp(cue.start);
+      list.append(row);
+    }
+  }
   function revokeSubUrl() { if (currentSubUrl) { URL.revokeObjectURL(currentSubUrl); currentSubUrl = null; } }
   function applyCurrentSubtitles() {
-    if (!currentSubRawVtt || !(player instanceof HTMLVideoElement)) return;
+    if (!currentSubRawVtt) return;
+    const shifted = shiftVtt(currentSubRawVtt, subOffsetSec);
+    parsedSubCues = parseVttCues(shifted);
+    renderSubCues();
+    if (!(player instanceof HTMLVideoElement)) return;
     revokeSubUrl();
-    currentSubUrl = URL.createObjectURL(new Blob([shiftVtt(currentSubRawVtt, subOffsetSec)], { type: 'text/vtt' }));
+    currentSubUrl = URL.createObjectURL(new Blob([shifted], { type: 'text/vtt' }));
     player.querySelectorAll('track[data-wp-sub]').forEach(t => t.remove());
     const track = document.createElement('track');
     track.kind = 'subtitles'; track.label = currentSubName || 'Subtitles'; track.srclang = 'en';
@@ -935,6 +1022,7 @@
     $('roomTitleText').textContent = roomSettings.title || 'Room';
     $('lockControls').checked = !!roomSettings.lockControls;
     $('autoPauseBuffer').checked = !!roomSettings.autoPauseBuffer;
+    if ($('isPublicRoom')) $('isPublicRoom').checked = !!roomSettings.isPublic;
     if (document.activeElement !== $('setRoomTitle')) $('setRoomTitle').value = roomSettings.title || '';
     if (roomSettings.theme) applyTheme(roomSettings.theme);
 
@@ -944,6 +1032,7 @@
       row.className = 'peer-row';
       row.dataset.peerId = p.id;
       if (activeSpeakers.has(p.id)) row.classList.add('speaking');
+      if (p.handRaised) row.classList.add('hand-raised');
 
       const top = document.createElement('div'); top.className = 'peer-row-top';
       const idBox = document.createElement('div'); idBox.className = 'peer-id';
@@ -954,6 +1043,7 @@
       const nm = document.createElement('strong'); nm.textContent = p.name + (p.id === myId || p.id === 'local' ? ' (you)' : '');
       const subParts = [];
       if (p.streaming) subParts.push('LIVE streaming');
+      else if (p.handRaised) subParts.push('Hand raised');
       else if (p.ready) subParts.push('Ready ✓');
       else if (p.status && p.status !== 'none') subParts.push(STATUS_LABELS[p.status] || p.status);
       else subParts.push(p.isHost ? 'Host' : 'Viewer');
@@ -963,6 +1053,7 @@
       idBox.append(av, nc);
 
       const act = document.createElement('div'); act.className = 'media-btns';
+      if (p.handRaised) { const hb = document.createElement('span'); hb.className = 'hand-badge'; hb.textContent = '✋'; hb.title = 'Hand raised'; act.append(hb); }
       if (p.isHost) { const crown = document.createElement('span'); crown.className = 'peer-tag'; crown.textContent = '★'; crown.title = 'Room Host'; act.append(crown); }
       if (isHost && p.id !== myId && p.id !== 'local') {
         const makeH = document.createElement('button'); makeH.type = 'button'; makeH.className = 'kick-btn'; makeH.textContent = '↑★'; makeH.title = `Make ${p.name} host`;
@@ -1005,6 +1096,8 @@
         $('popDrift').textContent = `${lastDriftMs} ms`;
         $('popMode').textContent = mode;
         if (mode === 'stream-host' || mode === 'stream-viewer' || !info.hasState) return;
+        // Never show a green "in sync" pill while the WebSocket is disconnected/reconnecting.
+        if (!ws || ws.readyState !== 1) { $('syncPill').hidden = true; return; }
         const rtt = info.rttMs == null ? '' : `${info.rttMs}ms`;
         const drift = Math.abs(lastDriftMs) < 250 ? 'in sync' : `${lastDriftMs > 0 ? '+' : ''}${(lastDriftMs / 1000).toFixed(1)}s`;
         setSyncPill(rtt ? `${drift} · ${rtt}` : drift, Math.abs(lastDriftMs) < 1200 ? 'ok' : 'warn', true);
@@ -2297,10 +2390,10 @@
   $('ccRate').onchange = () => { if (player) player.playbackRate = Number($('ccRate').value); };
   $('ccBmBtn').onclick = () => {
     if (!player && mode !== 'stream-viewer') return toast('Start watching something first.');
-    const t = currentVideoTime();
+    const t = Math.floor(currentVideoTime());
     const note = `Scene at ${fmtTime(t)}`;
     if (ws && ws.readyState === 1) send({ t: 'bookmark-add', time: t, note, emoji: '🔖' });
-    else { bookmarks.push({ id: `local_${Date.now()}`, time: Math.round(t), note, emoji: '🔖', by: myName || 'You' }); renderBookmarks(); }
+    else { bookmarks.push({ id: `local_${Date.now()}`, time: t, note, emoji: '🔖', by: myName || 'You' }); renderBookmarks(); }
     toast(`Bookmarked ${fmtTime(t)}!`);
   };
   $('ccSnapBtn').onclick = takeSnapshot;
@@ -2599,9 +2692,211 @@
     else if (e.key.toLowerCase() === 'm') { if (mode === 'stream-viewer') $('rMute').click(); else if (player) { player.muted = !player.muted; updateCinemaControlsUI(); toast(player.muted ? 'Muted' : 'Unmuted'); } }
     else if (e.key.toLowerCase() === 'f') { const el = $('screenWrap'); if (document.fullscreenElement) document.exitFullscreen?.(); else el.requestFullscreen?.(); }
     else if (e.key.toLowerCase() === 'b') { $('ccBmBtn').click(); }
+    else if (e.key.toLowerCase() === 's') { $('ccSkipIntroBtn')?.click(); }
+    else if (e.key.toLowerCase() === 'h') { $('raiseHandBtn')?.click(); }
     else if (e.key.toLowerCase() === 'l') { $('lightsBtn').click(); }
   });
   document.addEventListener('keyup', e => { if (e.key.toLowerCase() === 'v' && inVoice && $('pttMode').checked) setPtt(false); });
+
+  // ---------- v2.1–v2.2 Features ----------
+
+  // 1. Live Public Rooms Directory ("Happening Now")
+  async function fetchPublicRooms() {
+    const wrap = $('publicRoomsWrap'); const list = $('publicRoomsList');
+    if (!wrap || !list) return;
+    try {
+      const r = await fetch('/api/rooms', { cache: 'no-store' });
+      if (!r.ok) { wrap.hidden = true; return; }
+      const d = await r.json();
+      const items = Array.isArray(d.rooms) ? d.rooms : [];
+      wrap.hidden = !items.length;
+      list.replaceChildren();
+      for (const rm of items) {
+        const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'pub-room-chip';
+        const nm = document.createElement('span'); nm.textContent = rm.title || rm.room;
+        const cnt = document.createElement('span'); cnt.className = 'pub-room-count'; cnt.textContent = `${rm.peers} live`;
+        btn.title = rm.videoTitle ? `Watching: ${rm.videoTitle}` : `Join room ${rm.room}`;
+        btn.append(nm, cnt);
+        btn.onclick = () => enterRoom(rm.room);
+        list.append(btn);
+      }
+    } catch { wrap.hidden = true; }
+  }
+  if ($('refreshPublicBtn')) $('refreshPublicBtn').onclick = fetchPublicRooms;
+  fetchPublicRooms();
+  setInterval(() => { if (!$('lobby').hidden) fetchPublicRooms(); }, 15000);
+
+  // 2. Skip Intro (+85s)
+  if ($('ccSkipIntroBtn')) {
+    $('ccSkipIntroBtn').onclick = () => {
+      if (!player) return;
+      const target = Math.min(currentVideoDuration() || Infinity, (player.currentTime || 0) + 85);
+      player.currentTime = target;
+      flashSkip('right');
+      toast('Skipped intro (+85s)');
+    };
+  }
+
+  // 3. Raise Hand (voice/big-room etiquette)
+  let myHandRaised = false;
+  if ($('raiseHandBtn')) {
+    $('raiseHandBtn').onclick = () => {
+      myHandRaised = !myHandRaised;
+      $('raiseHandBtn').classList.toggle('active', myHandRaised);
+      $('raiseHandBtn').setAttribute('aria-pressed', String(myHandRaised));
+      $('raiseHandBtn').textContent = myHandRaised ? 'Lower hand' : 'Raise hand';
+      send({ t: 'hand-raise', raised: myHandRaised });
+      toast(myHandRaised ? 'Hand raised ✋' : 'Hand lowered');
+    };
+  }
+
+  // 4. Include isPublic in Host Room Settings save
+  const origSaveHost = $('saveHostSettings').onclick;
+  $('saveHostSettings').onclick = () => {
+    if (ws && ws.readyState === 1) {
+      send({
+        t: 'room-settings',
+        title: $('setRoomTitle').value.trim(),
+        lockControls: $('lockControls').checked,
+        autoPauseBuffer: $('autoPauseBuffer').checked,
+        isPublic: !!$('isPublicRoom')?.checked,
+        password: $('setRoomPwd').value
+      });
+      toast('Room settings saved!');
+    } else origSaveHost?.();
+  };
+
+  // 5. Subtitle Search & Continue Watching History
+  if ($('subCueSearch')) $('subCueSearch').oninput = renderSubCues;
+  if ($('clearHistoryBtn')) {
+    $('clearHistoryBtn').onclick = () => {
+      safeSet(localStorage, HIST_KEY, '[]');
+      renderWatchHistory();
+      toast('Watch history cleared');
+    };
+  }
+  renderWatchHistory();
+
+  // 6. Chat Slash Commands + Autocomplete Menu
+  const SLASH_CMDS = [
+    { cmd: '/help', desc: 'List commands' },
+    { cmd: '/shrug', desc: 'Send shrug emoticon' },
+    { cmd: '/roll', desc: 'Roll a die (e.g. /roll 20)' },
+    { cmd: '/flip', desc: 'Flip a coin' },
+    { cmd: '/me', desc: 'Emote action text' },
+    { cmd: '/time', desc: 'Post current timestamp' },
+    { cmd: '/ready', desc: 'Toggle ready status' },
+    { cmd: '/hand', desc: 'Raise or lower hand' },
+    { cmd: '/skip', desc: 'Skip intro (+85s)' },
+    { cmd: '/break', desc: 'Snack break (/break 5)' },
+    { cmd: '/theme', desc: 'obsidian | velvet | midnight | sepia' },
+    { cmd: '/clear', desc: 'Clear chat (host)' }
+  ];
+  const renderSlashMenu = val => {
+    const menu = $('slashMenu'); if (!menu) return;
+    if (!val.startsWith('/') || val.includes(' ')) { menu.hidden = true; return; }
+    const hits = SLASH_CMDS.filter(c => c.cmd.startsWith(val.toLowerCase()));
+    if (!hits.length) { menu.hidden = true; return; }
+    menu.hidden = false;
+    menu.replaceChildren();
+    for (const h of hits) {
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'slash-item';
+      const c = document.createElement('code'); c.textContent = h.cmd;
+      const d = document.createElement('span'); d.textContent = h.desc;
+      b.append(c, d);
+      b.onclick = () => { $('msg').value = `${h.cmd} `; menu.hidden = true; $('msg').focus(); };
+      menu.append(b);
+    }
+  };
+  $('msg').addEventListener('input', () => renderSlashMenu($('msg').value));
+
+  const runSlashCommand = raw => {
+    const parts = raw.trim().split(/\s+/);
+    const cmd = parts[0].toLowerCase();
+    const arg = raw.trim().slice(cmd.length).trim();
+    if (cmd === '/help') { addSysLog('Commands: ' + SLASH_CMDS.map(c => c.cmd).join(', ')); return true; }
+    if (cmd === '/shrug') { send({ t: 'chat', text: '¯\\_(ツ)_/¯' }); return true; }
+    if (cmd === '/roll') { const sides = Math.min(1000, Math.max(2, parseInt(arg, 10) || 6)); const n = 1 + Math.floor(Math.random() * sides); send({ t: 'chat', text: `rolled a d${sides} → ${n}` }); return true; }
+    if (cmd === '/flip') { send({ t: 'chat', text: `flipped a coin → ${Math.random() < 0.5 ? 'Heads' : 'Tails'}` }); return true; }
+    if (cmd === '/me' && arg) { send({ t: 'chat', text: `*${arg}*` }); return true; }
+    if (cmd === '/time') { send({ t: 'chat', text: `check out this moment`, timestamp: Math.floor(currentVideoTime()) }); return true; }
+    if (cmd === '/ready') { $('readyBtn').click(); return true; }
+    if (cmd === '/hand') { $('raiseHandBtn')?.click(); return true; }
+    if (cmd === '/skip') { $('ccSkipIntroBtn')?.click(); return true; }
+    if (cmd === '/break') { const m = Math.min(30, Math.max(1, parseInt(arg, 10) || 5)); send({ t: 'intermission', minutes: m }); return true; }
+    if (cmd === '/theme' && ['obsidian', 'velvet', 'midnight', 'sepia'].includes(arg.toLowerCase())) { applyTheme(arg.toLowerCase()); send({ t: 'room-meta', theme: arg.toLowerCase() }); return true; }
+    if (cmd === '/clear') { send({ t: 'chat-clear' }); return true; }
+    return false;
+  };
+
+  // Intercept slash commands cleanly before default sendChat
+  const prevSendKey = $('msg').onkeydown;
+  const prevSayClick = $('say').onclick;
+  const smartSend = () => {
+    const val = $('msg').value.trim();
+    if (val.startsWith('/') && runSlashCommand(val)) {
+      $('msg').value = '';
+      if ($('slashMenu')) $('slashMenu').hidden = true;
+      return;
+    }
+    if ($('slashMenu')) $('slashMenu').hidden = true;
+    prevSayClick?.();
+  };
+  $('say').onclick = smartSend;
+  $('msg').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); smartSend(); } else prevSendKey?.(e); };
+
+  // 7. Live Audio Spectrum Visualizer inside Studio Modal
+  let visRaf = null;
+  function drawAudioVisualizer() {
+    const modal = $('mixerModal'); const canvas = $('audioVisCanvas');
+    if (!modal || modal.hidden || !canvas) { visRaf = null; return; }
+    const g = canvas.getContext('2d');
+    const w = canvas.width, h = canvas.height;
+    g.clearRect(0, 0, w, h);
+    g.fillStyle = '#0d1016'; g.fillRect(0, 0, w, h);
+    const bars = 28;
+    const gap = 3;
+    const bw = (w - gap * (bars + 1)) / bars;
+    let data = null;
+    if (micAnalyser && micBuf && inVoice) {
+      micAnalyser.getByteFrequencyData(micBuf);
+      data = micBuf;
+    }
+    const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#f5c451';
+    const t = performance.now() / 1000;
+    for (let i = 0; i < bars; i++) {
+      let amp = 0.08 + 0.06 * Math.sin(t * 2.4 + i * 0.45);
+      if (data) {
+        const idx = Math.min(data.length - 1, Math.floor((i / bars) * data.length));
+        amp = Math.max(amp, (data[idx] / 255) * 0.96);
+      } else if (player && !player.paused) {
+        amp = 0.14 + 0.28 * Math.abs(Math.sin(t * 3.1 + i * 0.52) * Math.cos(t * 1.7 + i * 0.28));
+      }
+      const bh = Math.max(3, Math.round(amp * (h - 10)));
+      const x = gap + i * (bw + gap);
+      const y = h - 5 - bh;
+      g.fillStyle = accent;
+      g.globalAlpha = 0.4 + amp * 0.6;
+      g.fillRect(x, y, bw, bh);
+    }
+    g.globalAlpha = 1;
+    visRaf = requestAnimationFrame(drawAudioVisualizer);
+  }
+  const origOpenMixer = $('mixerToggleBtn').onclick;
+  const startMixerVis = () => { origOpenMixer?.(); if (!visRaf) visRaf = requestAnimationFrame(drawAudioVisualizer); };
+  $('mixerToggleBtn').onclick = startMixerVis;
+  $('menuAudioBtn').onclick = startMixerVis;
+
+  // 8. PWA Share Target (?url= or ?text= from Android Share menu)
+  (() => {
+    const qs = new URLSearchParams(location.search);
+    const sharedRaw = qs.get('url') || qs.get('text') || '';
+    const m = sharedRaw.match(/https?:\/\/[^\s]+/i);
+    if (m && !qs.get('room')) {
+      toast('Shared link detected! Create or join a room to play it.');
+      if ($('url')) $('url').value = m[0];
+    }
+  })();
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && player && Number.isFinite(player.currentTime)) saveProgress(player.currentTime, true);

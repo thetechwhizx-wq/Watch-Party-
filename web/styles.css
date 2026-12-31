@@ -1944,3 +1944,86 @@ button.ptt-holding { background: var(--good); color: var(--accent-ink); }
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ---------- v2.1–v2.2 Additions ---------- */
+.public-rooms {
+  margin-top: 18px;
+  max-width: 520px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.public-rooms-head { display: flex; align-items: center; justify-content: space-between; }
+.public-rooms-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.pub-room-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  min-height: 36px;
+  background: rgba(16, 19, 26, 0.88);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+.pub-room-chip:hover { border-color: var(--accent); background: var(--surface-3); }
+.pub-room-count {
+  font: 600 11px var(--font-mono);
+  color: var(--good);
+  background: rgba(45, 212, 160, 0.12);
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
+.cc-skip-intro {
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+  color: var(--accent);
+  font-size: 11px;
+}
+.cc-skip-intro:hover { background: rgba(245, 196, 81, 0.24); }
+
+.slash-menu {
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+.slash-item {
+  width: 100%;
+  justify-content: space-between;
+  min-height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+  font-weight: 500;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  color: var(--text-soft);
+}
+.slash-item code { color: var(--accent); font-weight: 600; }
+.slash-item:hover { background: var(--surface-3); color: var(--text); }
+
+.cue-list { max-height: 165px; overflow-y: auto; }
+.cue-item { cursor: pointer; }
+.cue-item:hover { border-color: var(--accent); }
+
+.audio-vis-canvas {
+  width: 100%;
+  height: 58px;
+  border-radius: var(--radius-xs);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  display: block;
+}
+
+.peer-row.hand-raised { border-color: var(--accent); background: var(--accent-soft); }
+.hand-badge { font-size: 11px; font-weight: 700; color: var(--accent); }
+.hist-bar { width: 100%; height: 3px; border-radius: 999px; background: var(--surface-3); margin-top: 3px; overflow: hidden; }
+.hist-bar span { display: block; height: 100%; background: var(--accent); }

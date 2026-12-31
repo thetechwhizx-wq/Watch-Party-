@@ -353,11 +353,34 @@ function makeSync(send, onBlocked, options = {}) {
     },
 
     getStatus() {
+      const driftMs = v && state ? Math.round((expected() - (v.currentTime || 0)) * 1000) : 0;
       return {
         offsetMs: Math.round(offset),
         rttMs: lastRtt == null ? null : Math.round(lastRtt),
+        driftMs,
         blocked,
+        suspended: syncSuspended,
         playing: state ? !!state.playing : false,
+        hasState: !!state,
+        seq: state?.seq || 0
+      };
+    },
+
+    getDiagnostics() {
+      const driftMs = v && state ? Math.round((expected() - (v.currentTime || 0)) * 1000) : 0;
+      return {
+        offsetMs: Math.round(offset),
+        rttMs: lastRtt == null ? null : Math.round(lastRtt),
+        driftMs,
+        clockSamples: clockSamples.length,
+        hardDriftPlaying,
+        hardDriftPaused,
+        softDrift,
+        rateStep,
+        allowRateAdjust,
+        driftRateActive,
+        blocked,
+        suspended: syncSuspended,
         hasState: !!state,
         seq: state?.seq || 0
       };

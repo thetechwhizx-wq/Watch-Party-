@@ -71,6 +71,14 @@
           <div id="previewTitle" class="preview-title">Room</div>
           <div id="previewMeta" class="preview-meta"></div>
         </div>
+
+        <div id="publicRoomsWrap" class="public-rooms" hidden>
+          <div class="public-rooms-head">
+            <span class="pane-label">Happening Now</span>
+            <button id="refreshPublicBtn" class="kick-btn" type="button" title="Refresh public rooms">↻</button>
+          </div>
+          <div id="publicRoomsList" class="public-rooms-list"></div>
+        </div>
       </section>
 
       <section class="lobby-card" aria-label="Create or join a screening room">
@@ -283,6 +291,7 @@
                   <button id="ccPlayBtn" class="cc-btn cc-play" type="button" aria-label="Play or pause"></button>
                   <button id="ccBackBtn" class="cc-btn" type="button" title="Back 10s (←)" aria-label="Rewind 10 seconds">-10s</button>
                   <button id="ccFwdBtn" class="cc-btn" type="button" title="Forward 10s (→)" aria-label="Forward 10 seconds">+10s</button>
+                  <button id="ccSkipIntroBtn" class="cc-btn cc-skip-intro" type="button" title="Skip intro +85s (S)" aria-label="Skip intro 85 seconds">Skip Intro</button>
                   <span id="ccTime" class="cc-time">0:00 / 0:00</span>
                 </div>
                 <div class="cc-group">
@@ -539,6 +548,8 @@
 
           <div id="reacts" class="reacts" aria-label="Quick reactions"></div>
 
+          <div id="slashMenu" class="slash-menu" hidden></div>
+
           <div class="chat-input-wrap">
             <button id="pollOpenBtn" class="small ghost tool-btn" type="button" title="Create a quick poll">Poll</button>
             <button id="dropTsBtn" class="small ghost tool-btn" type="button" title="Tag current video timestamp" aria-label="Tag timestamp" aria-pressed="false">@t</button>
@@ -589,6 +600,23 @@
                 <button id="wlAddBtn" class="small" type="button">Save</button>
               </div>
               <div id="wlList" class="media-list"></div>
+            </div>
+
+            <div class="rail-section" id="subCueSection" hidden>
+              <div class="pane-toolbar">
+                <span class="pane-label">Subtitle Search</span>
+                <span id="subCueCount" class="tab-count">0</span>
+              </div>
+              <input id="subCueSearch" type="text" placeholder="Search dialogue to jump…">
+              <div id="subCueList" class="media-list cue-list"></div>
+            </div>
+
+            <div class="rail-section" id="historySection" hidden>
+              <div class="pane-toolbar">
+                <span class="pane-label">Continue Watching</span>
+                <button id="clearHistoryBtn" class="kick-btn" type="button" title="Clear watch history">Clear</button>
+              </div>
+              <div id="historyList" class="media-list"></div>
             </div>
           </div>
         </div>
@@ -667,7 +695,10 @@
         <div class="rail-pane" id="pane-people" role="tabpanel" hidden>
           <div class="rail-scroll people-scroll">
             <div class="rail-section">
-              <div class="pane-label">Your status</div>
+              <div class="pane-toolbar">
+                <span class="pane-label">Your status</span>
+                <button id="raiseHandBtn" class="small ghost" type="button" aria-pressed="false" title="Raise hand to talk">Raise hand</button>
+              </div>
               <div class="status-chips" id="myStatusChips">
                 <button class="chip-btn active" data-status="none" type="button">Ready</button>
                 <button class="chip-btn" data-status="eating" type="button">Eating</button>
@@ -721,6 +752,11 @@
                 <span class="switch-ui"></span>
                 <span>Auto-pause when a friend buffers</span>
               </label>
+              <label class="switch-row">
+                <input type="checkbox" id="isPublicRoom">
+                <span class="switch-ui"></span>
+                <span>List room publicly on lobby</span>
+              </label>
               <button id="saveHostSettings" class="small primary" type="button" style="width:100%">Save Room Settings</button>
             </div>
           </div>
@@ -765,6 +801,9 @@
             <span>Output</span>
             <select id="outDevice" class="small-select" style="flex:1"></select>
           </div>
+          <div class="mixer-divider"></div>
+          <div class="mixer-title">Live Spectrum Visualizer</div>
+          <canvas id="audioVisCanvas" width="300" height="58" class="audio-vis-canvas" aria-label="Live audio spectrum"></canvas>
           <div class="mixer-divider"></div>
           <div class="mixer-title">Diagnostics</div>
           <pre id="diagBox" class="diag-box"></pre>
@@ -872,6 +911,8 @@
         <div class="sc-row"><kbd>M</kbd><span>Mute / Unmute</span></div>
         <div class="sc-row"><kbd>F</kbd><span>Fullscreen</span></div>
         <div class="sc-row"><kbd>B</kbd><span>Bookmark moment</span></div>
+        <div class="sc-row"><kbd>S</kbd><span>Skip intro (+85s)</span></div>
+        <div class="sc-row"><kbd>H</kbd><span>Raise / lower hand</span></div>
         <div class="sc-row"><kbd>L</kbd><span>Toggle Lights Off</span></div>
         <div class="sc-row"><kbd>V</kbd><span>Hold Push-to-Talk</span></div>
         <div class="sc-row"><kbd>?</kbd><span>Show shortcuts</span></div>

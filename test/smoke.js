@@ -124,6 +124,10 @@ async function testSyncEngine() {
   sync.configure({ hardDrift: 2.0, softDrift: 0.5, rateStep: 0.02, allowRateAdjust: false });
   sync.resetState();
   assert.strictEqual(sync.getStatus().hasState, false);
+  const diag = sync.getDiagnostics();
+  assert.strictEqual(diag.hardDriftPlaying, 2.0);
+  assert.strictEqual(diag.allowRateAdjust, false);
+  assert.ok(diag.clockSamples >= 1);
 
   sync.stop();
   console.log('PASS: sync.js unit checks');
@@ -188,7 +192,7 @@ async function testServer() {
     // HTTP & static routes (v2.0 assets included)
     const health = await httpGet(port, '/health');
     assert.strictEqual(health.status, 200);
-    assert.strictEqual(JSON.parse(health.body).version, '2.0.0');
+    assert.strictEqual(JSON.parse(health.body).version, '2.1.0');
 
     const iceRes = await httpGet(port, '/api/ice');
     assert.strictEqual(iceRes.status, 200);
@@ -207,16 +211,39 @@ async function testServer() {
     assert.strictEqual((await httpGet(port, '/api/oembed?url=http://127.0.0.1:3457/health')).status, 404);
     assert.strictEqual((await httpGet(port, '/api/oembed?url=https://evil.example.com/x')).status, 404);
 
-    // /api/feedback endpoint validation & accept
-    const fbOk = await httpReq(port, 'POST', '/api/feedback', { rating: 5, category: 'ux', message: 'Love v2!', room: 'demo', name: 'Tester' });
+    // /api/feedback POST + loopback GET JSON & CSV
+    const fbOk = await httpReq(port, 'POST', '/api/feedback', { rating: 5, category: 'ux', message: 'Love v2.1!', room: 'demo', name: 'Tester' });
     assert.strictEqual(fbOk.status, 200);
     assert.strictEqual(JSON.parse(fbOk.body).ok, true);
+    const fbGet = await httpGet(port, '/api/feedback');
+    assert.strictEqual(fbGet.status, 200);
+    assert.ok('avgRating' in JSON.parse(fbGet.body));
+    const fbCsv = await httpGet(port, '/api/feedback?format=csv');
+    assert.strictEqual(fbCsv.status, 200);
+    assert.ok(fbCsv.body.startsWith('at,rating,category,room,name,message'));
 
-    // WebSocket room + v2.0 protocol checks
+    // WebSocket room + v2.1 protocol checks
     const host = await connectWs(port);
     host.sendJson({ t: 'join', room: 'smoke-v2', name: 'Host', kind: 'web', avatar: '🎬', initialTitle: 'Friday Sci-Fi' });
     const hostWelcome = await host.next(m => m.t === 'welcome');
     assert.strictEqual(hostWelcome.settings.title, 'Friday Sci-Fi');
+
+    // Public room directory starts empty (private by default)
+    const pubBefore = JSON.parse((await httpGet(port, '/api/rooms')).body).rooms;
+    assert.strictEqual(pubBefore.length, 0, 'Private room must not appear in /api/rooms');
+
+    // Host marks room public -> appears in /api/rooms
+    host.sendJson({ t: 'room-settings', isPublic: true });
+    await host.next(m => m.t === 'peers' && m.settings?.isPublic === true);
+    const pubAfter = JSON.parse((await httpGet(port, '/api/rooms')).body).rooms;
+    assert.strictEqual(pubAfter.length, 1);
+    assert.strictEqual(pubAfter[0].room, 'smoke-v2');
+
+    // Hand raise broadcast
+    host.sendJson({ t: 'hand-raise', raised: true });
+    await host.next(m => m.t === 'peers' && m.peers.some(p => p.handRaised === true));
+    host.sendJson({ t: 'hand-raise', raised: false });
+    await host.next(m => m.t === 'peers' && m.peers.every(p => !p.handRaised));
 
     // /api/room/:code live preview
     const previewRes = await httpGet(port, '/api/room/smoke-v2');
