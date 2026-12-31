@@ -51,7 +51,7 @@
 
   // Core room state
   let ws = null, sync = null, myId = null, roomCode = '', myName = '', roomPassword = '', myAvatar = '🍿', myStatus = 'none';
-  let myReady = false, isHost = false, peers = [], queue = [], watchlist = [], bookmarks = [], heatmap = [];
+  let myReady = false, myHandRaised = false, isHost = false, peers = [], queue = [], watchlist = [], bookmarks = [], heatmap = [];
   let roomSettings = { hostId: null, title: '', theme: 'obsidian', lockControls: false, autoPauseBuffer: false, hasPassword: false };
   let roomStats = { startedAt: Date.now(), messagesSent: 0, reactionsSent: 0, videosWatched: 0, peakPeers: 1, bookmarksCount: 0, topReactor: null, nights: 1 };
   let intentionallyLeft = false, reconnectTimer = null, reconnectAttempts = 0, wakeTimer = null;
@@ -1012,7 +1012,7 @@
   }
 
   function renderPeers() {
-    const displayPeers = peers.length ? peers : [{ id: myId || 'local', name: myName || 'You', avatar: myAvatar, status: myStatus, isHost: true, ready: myReady, inVoice: false, streaming: false }];
+    const displayPeers = peers.length ? peers : [{ id: myId || 'local', name: myName || 'You', avatar: myAvatar, status: myStatus, isHost: true, ready: myReady, handRaised: myHandRaised, inVoice: false, streaming: false }];
     $('peerCount').textContent = String(displayPeers.length);
     isHost = peers.length ? roomSettings.hostId === myId : true;
     $('hostDrawer').hidden = !isHost;
@@ -2726,26 +2726,30 @@
   fetchPublicRooms();
   setInterval(() => { if (!$('lobby').hidden) fetchPublicRooms(); }, 15000);
 
-  // 2. Skip Intro (+85s)
+  // 2. Skip Intro (+85s, safely clamped before video end so short clips never reset to 0:00)
   if ($('ccSkipIntroBtn')) {
     $('ccSkipIntroBtn').onclick = () => {
       if (!player) return;
-      const target = Math.min(currentVideoDuration() || Infinity, (player.currentTime || 0) + 85);
+      const dur = currentVideoDuration();
+      const cur = player.currentTime || 0;
+      const maxJump = dur > 0 ? Math.max(0, dur - 2) : Infinity;
+      const target = Math.min(maxJump, cur + 85);
       player.currentTime = target;
+      updateCinemaControlsUI();
       flashSkip('right');
-      toast('Skipped intro (+85s)');
+      toast(dur > 0 && cur + 85 >= dur ? `Skipped near end (${fmtTime(target)})` : 'Skipped intro (+85s)');
     };
   }
 
   // 3. Raise Hand (voice/big-room etiquette)
-  let myHandRaised = false;
   if ($('raiseHandBtn')) {
     $('raiseHandBtn').onclick = () => {
       myHandRaised = !myHandRaised;
       $('raiseHandBtn').classList.toggle('active', myHandRaised);
       $('raiseHandBtn').setAttribute('aria-pressed', String(myHandRaised));
       $('raiseHandBtn').textContent = myHandRaised ? 'Lower hand' : 'Raise hand';
-      send({ t: 'hand-raise', raised: myHandRaised });
+      if (ws && ws.readyState === 1) send({ t: 'hand-raise', raised: myHandRaised });
+      else renderPeers();
       toast(myHandRaised ? 'Hand raised ✋' : 'Hand lowered');
     };
   }
@@ -2810,22 +2814,27 @@
   };
   $('msg').addEventListener('input', () => renderSlashMenu($('msg').value));
 
+  const postOrLocalChat = (text, timestamp = undefined) => {
+    if (ws && ws.readyState === 1) send({ t: 'chat', text, ...(timestamp !== undefined ? { timestamp } : {}) });
+    else addLog({ name: myName || 'You', clientId: CLIENT_ID, avatar: myAvatar, text, timestamp, at: Date.now() });
+  };
+
   const runSlashCommand = raw => {
     const parts = raw.trim().split(/\s+/);
     const cmd = parts[0].toLowerCase();
     const arg = raw.trim().slice(cmd.length).trim();
     if (cmd === '/help') { addSysLog('Commands: ' + SLASH_CMDS.map(c => c.cmd).join(', ')); return true; }
-    if (cmd === '/shrug') { send({ t: 'chat', text: '¯\\_(ツ)_/¯' }); return true; }
-    if (cmd === '/roll') { const sides = Math.min(1000, Math.max(2, parseInt(arg, 10) || 6)); const n = 1 + Math.floor(Math.random() * sides); send({ t: 'chat', text: `rolled a d${sides} → ${n}` }); return true; }
-    if (cmd === '/flip') { send({ t: 'chat', text: `flipped a coin → ${Math.random() < 0.5 ? 'Heads' : 'Tails'}` }); return true; }
-    if (cmd === '/me' && arg) { send({ t: 'chat', text: `*${arg}*` }); return true; }
-    if (cmd === '/time') { send({ t: 'chat', text: `check out this moment`, timestamp: Math.floor(currentVideoTime()) }); return true; }
+    if (cmd === '/shrug') { postOrLocalChat('¯\\_(ツ)_/¯'); return true; }
+    if (cmd === '/roll') { const sides = Math.min(1000, Math.max(2, parseInt(arg, 10) || 6)); const n = 1 + Math.floor(Math.random() * sides); postOrLocalChat(`rolled a d${sides} → ${n}`); return true; }
+    if (cmd === '/flip') { postOrLocalChat(`flipped a coin → ${Math.random() < 0.5 ? 'Heads' : 'Tails'}`); return true; }
+    if (cmd === '/me' && arg) { postOrLocalChat(`*${arg}*`); return true; }
+    if (cmd === '/time') { postOrLocalChat('check out this moment', Math.floor(currentVideoTime())); return true; }
     if (cmd === '/ready') { $('readyBtn').click(); return true; }
     if (cmd === '/hand') { $('raiseHandBtn')?.click(); return true; }
     if (cmd === '/skip') { $('ccSkipIntroBtn')?.click(); return true; }
-    if (cmd === '/break') { const m = Math.min(30, Math.max(1, parseInt(arg, 10) || 5)); send({ t: 'intermission', minutes: m }); return true; }
+    if (cmd === '/break') { const m = Math.min(30, Math.max(1, parseInt(arg, 10) || 5)); if (ws && ws.readyState === 1) send({ t: 'intermission', minutes: m }); else applyIntermission(Date.now() + m * 60000, myName || 'You'); return true; }
     if (cmd === '/theme' && ['obsidian', 'velvet', 'midnight', 'sepia'].includes(arg.toLowerCase())) { applyTheme(arg.toLowerCase()); send({ t: 'room-meta', theme: arg.toLowerCase() }); return true; }
-    if (cmd === '/clear') { send({ t: 'chat-clear' }); return true; }
+    if (cmd === '/clear') { if (ws && ws.readyState === 1) send({ t: 'chat-clear' }); else $('log').replaceChildren(); return true; }
     return false;
   };
 

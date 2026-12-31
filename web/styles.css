@@ -2035,9 +2035,9 @@ button.ptt-holding { background: var(--good); color: var(--accent-ink); }
   position: absolute;
   left: 0;
   right: 0;
-  height: 11.5%;
+  height: 15.5%;
   background: #000;
-  z-index: 3;
+  z-index: 5;
   pointer-events: none;
 }
 .screen-wrap.mask-scope::before { top: 0; }
@@ -2048,13 +2048,51 @@ button.ptt-holding { background: var(--good); color: var(--accent-ink); }
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 12.5%;
+  width: 14%;
   background: #000;
-  z-index: 3;
+  z-index: 5;
   pointer-events: none;
 }
 .screen-wrap.mask-classic::before { left: 0; }
 .screen-wrap.mask-classic::after { right: 0; }
+
+/* Raise hand uses warm amber to match peer badge */
+button#raiseHandBtn.active {
+  color: var(--accent);
+  border-color: var(--accent-ring);
+  background: var(--accent-soft);
+}
+
+/* Mobile dock-bar & lobby header overlap fixes */
+@media (max-width: 720px) {
+  .dock-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 9px 10px;
+  }
+  .dock-group {
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .dock-left {
+    flex: none;
+    justify-content: space-between;
+  }
+  .dock-left .now-playing-text {
+    max-width: none;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .dock-divider { display: none; }
+}
+
+@media (max-width: 520px) {
+  .lobby-nav { gap: 8px; padding: 14px 0; }
+  .lobby-nav .brand { font-size: 16px; white-space: nowrap; gap: 7px; }
+  .lobby-nav-actions { gap: 5px; }
+  .lobby-nav-actions button.small { padding: 0 8px; font-size: 11px; min-height: 29px; }
+}
 
 /* Chat filtering modes */
 #log[data-filter="chat"] .msg.sys,

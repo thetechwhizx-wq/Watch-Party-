@@ -192,7 +192,7 @@ async function testServer() {
     // HTTP & static routes (v2.0 assets included)
     const health = await httpGet(port, '/health');
     assert.strictEqual(health.status, 200);
-    assert.strictEqual(JSON.parse(health.body).version, '2.2.0');
+    assert.strictEqual(JSON.parse(health.body).version, '2.3.0');
 
     const iceRes = await httpGet(port, '/api/ice');
     assert.strictEqual(iceRes.status, 200);

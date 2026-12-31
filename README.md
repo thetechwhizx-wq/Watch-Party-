@@ -1,4 +1,4 @@
-# Watch Party (v2.2)
+# Watch Party (v2.3)
 
 Watch movies, TV shows, YouTube, and streaming sites together in tight sync — transformed into a boutique cinema screening room with custom player controls, reaction heatmaps, scene bookmarks, an instant built-in Demo Reel, live public rooms, studio audio spectrum visualization, searchable subtitles, QR invites, and a tester feedback insights dashboard.
 

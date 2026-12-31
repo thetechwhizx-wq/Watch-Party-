@@ -11,7 +11,7 @@ const DATA_DIR = path.join(ROOT_DIR, 'data');
 const STORE_FILE = path.join(DATA_DIR, 'rooms.json');
 const FEEDBACK_FILE = path.join(DATA_DIR, 'feedback.jsonl');
 const PERSIST_ENABLED = process.env.DISABLE_PERSISTENCE !== '1';
-const APP_VERSION = '2.2.0';
+const APP_VERSION = '2.3.0';
 
 // Explicit allowlist of static files served by the HTTP server.
 const STATIC_FILES = new Map([
