@@ -59,7 +59,7 @@ chrome.runtime.onConnect.addListener(port => {
       ws.onmessage = e => {
         try {
           const data = JSON.parse(e.data);
-          if (data.t === 'pong' || data.t === 'state' || data.t === 'peers' || data.t === 'reaction-burst' || data.t === 'intermission' || data.t === 'countdown' || data.t === 'rps' || data.t === 'rps-result') {
+          if (data.t === 'pong' || data.t === 'state' || data.t === 'peers' || data.t === 'reaction-burst' || data.t === 'intermission' || data.t === 'countdown' || data.t === 'rps' || data.t === 'rps-result' || data.t === 'trivia' || data.t === 'trivia-result' || data.t === 'wheel-result') {
             safePost(data);
           } else if (data.t === 'welcome') {
             if (Array.isArray(data.peers)) safePost({ t: 'peers', peers: data.peers });

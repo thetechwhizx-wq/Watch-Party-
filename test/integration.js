@@ -269,11 +269,112 @@ async function testRoomNameJoinAndRps() {
   }
 }
 
+async function testV4Features() {
+  const port = 3465;
+  const child = await startServer(port, { DISABLE_PERSISTENCE: '1' });
+  try {
+    const host = await connectWs(port);
+    host.sendJson({ t: 'join', action: 'create', roomName: 'V4 Cinema', name: 'Host', avatar: '🎬' });
+    const hWel = await host.next(m => m.t === 'welcome');
+
+    const mod = await connectWs(port);
+    mod.sendJson({ t: 'join', action: 'join', roomName: 'V4 Cinema', name: 'Mod', avatar: '🛡️' });
+    const mWel = await mod.next(m => m.t === 'welcome');
+
+    const guest = await connectWs(port);
+    guest.sendJson({ t: 'join', action: 'join', roomName: 'V4 Cinema', name: 'Guest', avatar: '🍿' });
+    const gWel = await guest.next(m => m.t === 'welcome');
+
+    // 1. Vibe Pulse
+    guest.sendJson({ t: 'profile', vibe: 'hyped' });
+    await host.next(m => m.t === 'peers' && m.peers.some(p => p.id === gWel.id && p.vibe === 'hyped'));
+
+    // 2. Co-Host / Moderator promotion + privileged clear/poll-close
+    host.sendJson({ t: 'cohost-toggle', targetId: mWel.id });
+    await mod.next(m => m.t === 'peers' && m.peers.some(p => p.id === mWel.id && p.isCoHost === true));
+
+    // 3. Slow Mode cooldown enforced for regular guest, bypassed by Co-Host
+    host.sendJson({ t: 'room-settings', slowModeSec: 3 });
+    await guest.next(m => m.t === 'peers' && m.settings?.slowModeSec === 3);
+
+    guest.sendJson({ t: 'chat', text: 'First message' });
+    const firstMsg = await host.next(m => m.t === 'chat' && m.text === 'First message');
+    guest.sendJson({ t: 'chat', text: 'Too fast!' });
+    const slowErr = await guest.next(m => m.t === 'chat-error');
+    assert.ok(slowErr.message.toLowerCase().includes('slow mode'), 'Slow mode must reject rapid guest messages');
+
+    mod.sendJson({ t: 'chat', text: 'Mod msg 1' });
+    await host.next(m => m.t === 'chat' && m.text === 'Mod msg 1');
+    mod.sendJson({ t: 'chat', text: 'Mod msg 2' });
+    await host.next(m => m.t === 'chat' && m.text === 'Mod msg 2');
+
+    // 4. Edit & Delete chat messages
+    guest.sendJson({ t: 'msg-edit', id: firstMsg.id, text: 'Edited message!' });
+    const edited = await host.next(m => m.t === 'msg-edit' && m.id === firstMsg.id);
+    assert.strictEqual(edited.text, 'Edited message!');
+    assert.strictEqual(edited.edited, true, 'Edited message must carry edited: true flag');
+
+    mod.sendJson({ t: 'msg-delete', id: firstMsg.id });
+    const deleted = await guest.next(m => m.t === 'msg-delete' && m.id === firstMsg.id);
+    assert.strictEqual(deleted.id, firstMsg.id);
+
+    // Co-host can clear chat & close poll
+    mod.sendJson({ t: 'chat-clear' });
+    await guest.next(m => m.t === 'chat-clear');
+
+    // 5. Trivia Blitz (10s, secret answers until reveal, points tracking)
+    host.sendJson({ t: 'trivia-start' });
+    const trStart = await guest.next(m => m.t === 'trivia' && m.trivia?.status === 'answering');
+    assert.strictEqual(trStart.trivia.ans, undefined, 'Correct answer must stay hidden while answering');
+    assert.strictEqual(trStart.trivia.opts.length, 4);
+    host.sendJson({ t: 'trivia-answer', idx: 0 });
+    mod.sendJson({ t: 'trivia-answer', idx: 1 });
+    guest.sendJson({ t: 'trivia-answer', idx: 2 });
+    const trRes = await host.next(m => m.t === 'trivia-result');
+    assert.ok(typeof trRes.trivia.ans === 'number', 'Result must reveal correct answer index');
+    assert.ok(trRes.trivia.scores && typeof trRes.trivia.scores === 'object', 'Result must include trivia scoreboard');
+
+    // 6. Spin the Movie Wheel (server-authoritative pick)
+    host.sendJson({ t: 'wheel-spin', options: ['Dune', 'Interstellar', 'Arrival'] });
+    const wheel = await guest.next(m => m.t === 'wheel-result');
+    assert.ok(['Dune', 'Interstellar', 'Arrival'].includes(wheel.wheel.winner));
+    assert.strictEqual(wheel.wheel.options[wheel.wheel.winIdx], wheel.wheel.winner);
+
+    // 7. Rate Movie & Persistent Movie Diary
+    host.sendJson({ t: 'rate-submit', stars: 5, movieTitle: 'Dune Part Two', note: 'Mind-blowing sound!' });
+    const r1 = await guest.next(m => m.t === 'ratings' && m.diary.length === 1);
+    assert.strictEqual(r1.diary[0].avgRating, 5);
+    guest.sendJson({ t: 'rate-submit', stars: 4, movieTitle: 'Dune Part Two', note: 'Loved the visuals' });
+    const r2 = await host.next(m => m.t === 'ratings' && m.diary[0].votes === 2);
+    assert.strictEqual(r2.diary[0].avgRating, 4.5);
+
+    // 8. Safety Report feedback category
+    const safetyPost = await new Promise((resolve, reject) => {
+      const payload = JSON.stringify({ rating: 3, category: 'safety', message: 'Test safety report', room: 'V4 Cinema', name: 'Guest' });
+      const req = http.request({
+        host: '127.0.0.1', port, path: '/api/feedback', method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
+      }, res => {
+        let d = ''; res.on('data', c => d += c); res.on('end', () => resolve({ status: res.statusCode, body: d }));
+      });
+      req.on('error', reject); req.write(payload); req.end();
+    });
+    assert.strictEqual(safetyPost.status, 200);
+    assert.strictEqual(JSON.parse(safetyPost.body).ok, true);
+
+    host.close(); mod.close(); guest.close();
+    console.log('PASS: v4.0 Co-Host, Slow Mode, msg edit/delete, Trivia Blitz, Movie Wheel, Ratings/Diary & Safety Report tests');
+  } finally {
+    child.kill();
+  }
+}
+
 (async () => {
   await testFeedbackTokenAuth();
   await testFiveUserRoomStress();
   await testPersistenceAcrossRestart();
   await testRoomNameJoinAndRps();
+  await testV4Features();
 })().catch(err => {
   console.error('INTEGRATION TEST FAILED:', err);
   process.exit(1);

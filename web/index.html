@@ -33,11 +33,12 @@
           <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M7 5l12 7-12 7V5z"/></svg>
         </span>
         <span>Watch Party</span>
-        <span class="version-tag">3.0</span>
+        <span class="version-tag">4.0</span>
       </div>
       <div class="lobby-nav-actions">
         <button id="lobbyDemoBtn" class="small ghost" type="button">Try Demo Reel</button>
         <button id="lobbyFeedbackBtn" class="small ghost" type="button">Feedback</button>
+        <button id="lobbyPrivacyBtn" class="small ghost" type="button">Privacy</button>
       </div>
     </header>
 
@@ -187,8 +188,10 @@
           <div id="moreMenu" class="popover-card menu-list" hidden>
             <button id="menuAudioBtn" class="menu-item" type="button">Audio &amp; Voice Studio</button>
             <button id="menuRecapBtn" class="menu-item" type="button">Night Recap Card</button>
+            <button id="menuExportBtn" class="menu-item" type="button">Export Summary (.md)</button>
             <button id="menuShortcutsBtn" class="menu-item" type="button">Keyboard Shortcuts <kbd>?</kbd></button>
             <button id="menuFeedbackBtn" class="menu-item" type="button">Send Feedback</button>
+            <button id="menuPrivacyBtn" class="menu-item" type="button">Privacy &amp; Safety</button>
             <div class="menu-sep"></div>
             <button id="leave" class="menu-item danger-text" type="button">Leave Room</button>
           </div>
@@ -237,9 +240,30 @@
               <button id="rpsBannerPlayBtn" class="small primary" type="button">Pick now</button>
             </div>
 
+            <div id="triviaToastBanner" class="rps-toast-banner trivia-banner" hidden>
+              <span id="triviaBannerText">Movie Trivia Blitz — 10s left!</span>
+              <button id="triviaBannerPlayBtn" class="small primary" type="button">Answer</button>
+            </div>
+
+            <div id="upNextOverlay" class="up-next-overlay" hidden>
+              <div class="up-next-card">
+                <span class="pane-label">Up Next</span>
+                <strong id="upNextTitle">Next video</strong>
+                <span id="upNextCount" class="hint">Playing in 10s…</span>
+                <div class="row" style="justify-content:center;gap:8px;margin-top:6px">
+                  <button id="upNextPlayNowBtn" class="small primary" type="button">Play Now</button>
+                  <button id="upNextCancelBtn" class="small ghost" type="button">Cancel</button>
+                </div>
+              </div>
+            </div>
+
             <!-- Stage host (video, iframe, demo canvas, or centered empty chooser) -->
             <div id="screen">
               <div id="emptyStage" class="empty-stage">
+                <div id="onboardTip" class="onboard-tip" hidden>
+                  <span><strong>Quick start:</strong> 1. Invite friends with 1 link · 2. Pick a video · 3. Use <em>Play</em> for games &amp; ratings</span>
+                  <button id="dismissOnboardBtn" class="kick-btn" type="button" aria-label="Dismiss tip">×</button>
+                </div>
                 <div class="empty-head">
                   <h2>What are we watching?</h2>
                   <p>Pick how you want to watch — drag &amp; drop a video or subtitle file anytime.</p>
@@ -334,7 +358,8 @@
                       <div class="mixer-row"><span>Contrast</span><input id="picContrast" type="range" min="0.6" max="1.6" step="0.05" value="1"><strong id="picContrastVal">100%</strong></div>
                       <div class="mixer-row"><span>Saturation</span><input id="picSat" type="range" min="0" max="1.8" step="0.05" value="1"><strong id="picSatVal">100%</strong></div>
                       <div class="mixer-row"><span>Warmth</span><input id="picWarm" type="range" min="0" max="0.45" step="0.05" value="0"><strong id="picWarmVal">0%</strong></div>
-                      <div class="row" style="justify-content:space-between;margin-top:4px;gap:6px">
+                      <div class="mixer-row"><span>Zoom</span><input id="picZoom" type="range" min="1" max="1.5" step="0.05" value="1"><strong id="picZoomVal">100%</strong></div>
+                      <div class="row" style="justify-content:space-between;margin-top:4px;gap:6px;flex-wrap:wrap">
                         <select id="picFit" class="small-select" title="Video aspect fit">
                           <option value="contain" selected>Fit (Full)</option>
                           <option value="cover">Fill (Crop)</option>
@@ -344,7 +369,13 @@
                           <option value="scope">Frame: 21:9</option>
                           <option value="classic">Frame: 4:3</option>
                         </select>
+                        <button id="picMirrorBtn" class="small ghost" type="button" aria-pressed="false" title="Flip video horizontally">Flip</button>
                         <button id="picResetBtn" class="small ghost" type="button">Reset</button>
+                      </div>
+                      <div class="row" style="justify-content:space-between;margin-top:6px;gap:6px">
+                        <button id="loopABtn" class="small ghost" type="button" style="flex:1">Loop A</button>
+                        <button id="loopBBtn" class="small ghost" type="button" style="flex:1">Loop B</button>
+                        <button id="loopClearBtn" class="small ghost" type="button" hidden>Off</button>
                       </div>
                     </div>
                   </div>
@@ -504,6 +535,16 @@
             <option value="rgba(11,13,18,0.45)">Soft box</option>
             <option value="transparent">No box</option>
           </select>
+          <select id="subFont" class="small-select" title="Subtitle font">
+            <option value="sans-serif" selected>Font: Sans</option>
+            <option value="Georgia, serif">Font: Serif</option>
+            <option value="monospace">Font: Mono</option>
+          </select>
+          <select id="subOffsetY" class="small-select" title="Subtitle height">
+            <option value="auto" selected>Pos: Normal</option>
+            <option value="-4">Pos: Raised</option>
+            <option value="-7">Pos: High</option>
+          </select>
         </div>
 
         <div id="xferBanner" class="ctx-strip" hidden>
@@ -619,7 +660,11 @@
             <div class="rail-section">
               <div class="pane-toolbar">
                 <span class="pane-label">Scene Moments</span>
-                <span id="bmCount" class="tab-count">0</span>
+                <div class="row" style="gap:4px">
+                  <button id="chapterPrevBtn" class="kick-btn" type="button" title="Previous moment ([)">⏮</button>
+                  <button id="chapterNextBtn" class="kick-btn" type="button" title="Next moment (])">⏭</button>
+                  <span id="bmCount" class="tab-count">0</span>
+                </div>
               </div>
               <div class="row" style="gap:6px">
                 <input id="bmNoteInput" type="text" placeholder="Note for current moment…" maxlength="80">
@@ -638,6 +683,14 @@
                 <button id="wlAddBtn" class="small" type="button">Save</button>
               </div>
               <div id="wlList" class="media-list"></div>
+            </div>
+
+            <div class="rail-section" id="diarySection">
+              <div class="pane-toolbar">
+                <span class="pane-label">Movie Diary</span>
+                <span id="diaryCount" class="tab-count">0</span>
+              </div>
+              <div id="diaryList" class="media-list"></div>
             </div>
 
             <div class="rail-section" id="subCueSection" hidden>
@@ -696,6 +749,73 @@
                 <div id="rpsHeadline" class="rps-headline">Winner!</div>
                 <div id="rpsRevealList" class="rps-reveal-list"></div>
                 <button id="rpsAgainBtn" class="small primary" type="button" style="width:100%;margin-top:8px">Play Again (10s)</button>
+              </div>
+              <div id="rpsScoresBar" class="rps-scores-bar" hidden></div>
+            </div>
+
+            <div class="rail-section trivia-card" id="triviaCard">
+              <div class="pane-toolbar">
+                <span class="pane-label">Movie Trivia Blitz</span>
+                <span id="triviaTimerPill" class="rps-timer-pill" hidden>10s</span>
+              </div>
+              <div id="triviaCat" class="rps-sub">10-second cinema quiz with live scoreboard!</div>
+              <div id="triviaIdleWrap">
+                <button id="triviaStartBtn" class="small primary" type="button" style="width:100%">Start Trivia (10s)</button>
+              </div>
+              <div id="triviaPlayWrap" hidden>
+                <div class="rps-progress-track"><div id="triviaProgressFill" class="rps-progress-fill"></div></div>
+                <div id="triviaQuestion" class="trivia-q">Question?</div>
+                <div id="triviaOpts" class="trivia-opts"></div>
+                <div id="triviaPickedChips" class="rps-picked-chips"></div>
+              </div>
+              <div id="triviaResultWrap" hidden>
+                <div id="triviaHeadline" class="rps-headline">Result</div>
+                <button id="triviaAgainBtn" class="small primary" type="button" style="width:100%;margin-top:6px">Next Question (10s)</button>
+              </div>
+              <div id="triviaScoresBar" class="rps-scores-bar" hidden></div>
+            </div>
+
+            <div class="rail-section wheel-card" id="wheelCard">
+              <div class="pane-toolbar">
+                <span class="pane-label">Spin the Movie Wheel</span>
+                <button id="wheelFromWlBtn" class="small ghost" type="button" title="Load unwatched titles from Shared Watchlist">Watchlist</button>
+              </div>
+              <div class="wheel-wrap">
+                <div class="wheel-pointer" aria-hidden="true">▼</div>
+                <canvas id="wheelCanvas" width="210" height="210" aria-label="Movie roulette wheel"></canvas>
+              </div>
+              <div id="wheelWinnerText" class="rps-headline" hidden>Winner!</div>
+              <input id="wheelOptsInput" type="text" placeholder="Dune, Parasite, Up, Interstellar" maxlength="240">
+              <button id="wheelSpinBtn" class="small primary" type="button" style="width:100%">Spin Wheel</button>
+            </div>
+
+            <div class="rail-section" id="rateCard">
+              <div class="pane-toolbar">
+                <span class="pane-label">Rate Tonight's Movie</span>
+                <span id="rateAvgBadge" class="tab-count">—</span>
+              </div>
+              <div class="star-row compact-stars" id="movieRateStars" aria-label="Movie rating">
+                <button type="button" data-mstar="1">★</button>
+                <button type="button" data-mstar="2">★</button>
+                <button type="button" data-mstar="3">★</button>
+                <button type="button" data-mstar="4">★</button>
+                <button type="button" data-mstar="5" class="lit">★</button>
+              </div>
+              <div class="row" style="gap:6px">
+                <input id="movieRateNote" type="text" placeholder="1-line review (optional)" maxlength="180">
+                <button id="movieRateSendBtn" class="small primary" type="button">Rate</button>
+              </div>
+            </div>
+
+            <div class="rail-section">
+              <div class="pane-toolbar">
+                <span class="pane-label">Sleep Timer</span>
+                <span id="sleepBadge" class="tab-count">Off</span>
+              </div>
+              <div class="btn-grid-3">
+                <button class="small" data-sleep="15" type="button">15m</button>
+                <button class="small" data-sleep="30" type="button">30m</button>
+                <button class="small" data-sleep="0" type="button">Off</button>
               </div>
             </div>
 
@@ -781,14 +901,30 @@
                 <button class="chip-btn" data-status="brb" type="button">BRB</button>
                 <button class="chip-btn" data-status="hyped" type="button">Hyped</button>
               </div>
+              <div class="pane-label" style="margin-top:6px">Movie mood</div>
+              <div class="status-chips" id="myVibeChips">
+                <button class="chip-btn active" data-vibe="none" type="button">Neutral</button>
+                <button class="chip-btn" data-vibe="cozy" type="button">Cozy</button>
+                <button class="chip-btn" data-vibe="laughing" type="button">Laughing</button>
+                <button class="chip-btn" data-vibe="scared" type="button">Scared</button>
+                <button class="chip-btn" data-vibe="mindblown" type="button">Mind-blown</button>
+                <button class="chip-btn" data-vibe="sleepy" type="button">Sleepy</button>
+              </div>
             </div>
 
             <div class="rail-section">
               <div class="pane-toolbar">
                 <span class="pane-label">In room</span>
-                <span id="hostBadgePill" class="peer-tag ok" hidden>You are Host</span>
+                <div class="row" style="gap:6px">
+                  <span id="hostBadgePill" class="peer-tag ok" hidden>You are Host</span>
+                </div>
               </div>
               <div id="peers" class="peers-stack"></div>
+              <label class="switch-row compact" style="margin-top:6px">
+                <input type="checkbox" id="joinChimeCheck" checked>
+                <span class="switch-ui"></span>
+                <span>Gentle chime when friends join</span>
+              </label>
             </div>
 
             <div class="rail-section" id="roomThemeSection">
@@ -816,6 +952,15 @@
                   <input id="setRoomPwd" type="password" placeholder="Leave blank to unlock" maxlength="64" autocomplete="new-password">
                   <button id="toggleHostPwdBtn" class="inline-action" type="button" aria-label="Show room password">Show</button>
                 </div>
+              </div>
+              <div class="mixer-row">
+                <span>Chat slow mode</span>
+                <select id="slowModeSel" class="small-select" style="flex:1">
+                  <option value="0" selected>Off</option>
+                  <option value="3">3 seconds</option>
+                  <option value="10">10 seconds</option>
+                  <option value="30">30 seconds</option>
+                </select>
               </div>
               <label class="switch-row">
                 <input type="checkbox" id="lockControls">
@@ -875,6 +1020,22 @@
           <div class="mixer-row" id="outDeviceRow" hidden>
             <span>Output</span>
             <select id="outDevice" class="small-select" style="flex:1"></select>
+          </div>
+          <div class="mixer-divider"></div>
+          <div class="mixer-title">Ambient Soundscape</div>
+          <div class="mixer-row">
+            <span>Room sound</span>
+            <select id="ambientSelect" class="small-select" style="flex:1">
+              <option value="off" selected>Off</option>
+              <option value="rain">Soft Rain</option>
+              <option value="fire">Fireplace Crackle</option>
+              <option value="vinyl">Late-Night Vinyl</option>
+            </select>
+          </div>
+          <div class="mixer-row">
+            <span>Volume</span>
+            <input id="ambientVol" type="range" min="0" max="1" step="0.05" value="0.25">
+            <strong id="ambientVolVal">25%</strong>
           </div>
           <div class="mixer-divider"></div>
           <div class="mixer-title">Live Spectrum Visualizer</div>
@@ -986,6 +1147,7 @@
         <div class="sc-row"><kbd>M</kbd><span>Mute / Unmute</span></div>
         <div class="sc-row"><kbd>F</kbd><span>Fullscreen</span></div>
         <div class="sc-row"><kbd>B</kbd><span>Bookmark moment</span></div>
+        <div class="sc-row"><kbd>[ / ]</kbd><span>Prev / next moment</span></div>
         <div class="sc-row"><kbd>S</kbd><span>Skip intro (+85s)</span></div>
         <div class="sc-row"><kbd>H</kbd><span>Raise / lower hand</span></div>
         <div class="sc-row"><kbd>L</kbd><span>Toggle Lights Off</span></div>
@@ -996,7 +1158,7 @@
     </div>
   </div>
 
-  <!-- Feedback Modal -->
+  <!-- Feedback / Report Modal -->
   <div id="feedbackModal" class="modal-backdrop" hidden>
     <div class="modal-card modal-sm" role="dialog" aria-modal="true" aria-labelledby="feedbackTitle">
       <div class="panel-head">
@@ -1015,10 +1177,31 @@
         <option value="feature">Feature idea</option>
         <option value="ux">Design / UX</option>
         <option value="bug">Bug report</option>
+        <option value="safety">Safety / Report user</option>
         <option value="other">General feedback</option>
       </select>
       <textarea id="fbMessage" rows="3" maxlength="800" placeholder="What worked great? What should we improve?"></textarea>
       <button id="fbSubmitBtn" class="primary" type="button">Submit Feedback</button>
+    </div>
+  </div>
+
+  <!-- Privacy & Safety Center Modal -->
+  <div id="privacyModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-md" role="dialog" aria-modal="true" aria-labelledby="privacyTitle">
+      <div class="panel-head">
+        <strong id="privacyTitle" style="font-size:15px">Privacy &amp; Safety</strong>
+        <button id="closePrivacyBtn" class="small ghost" type="button">Close</button>
+      </div>
+      <div class="privacy-copy">
+        <p><strong>No accounts &amp; no ad trackers.</strong> We never ask for your email, phone number, or personal details.</p>
+        <p><strong>Local files stay local.</strong> Synced videos never upload to our servers. Streams &amp; voice travel directly between friends over encrypted WebRTC.</p>
+        <p><strong>Password protection.</strong> Optional room passwords are protected with salted <code>scrypt</code> hashing.</p>
+        <p><strong>Community controls.</strong> Use <em>Co-Host</em>, <em>Slow mode</em>, <em>Mute chat</em>, or <em>Report</em> anytime to keep your room welcoming.</p>
+      </div>
+      <div class="row" style="justify-content:space-between;margin-top:8px">
+        <a class="btn-link small" href="/privacy" target="_blank" rel="noopener noreferrer">Full Privacy Policy</a>
+        <button id="privacyReportBtn" class="small ghost" type="button">Report an Issue</button>
+      </div>
     </div>
   </div>
 

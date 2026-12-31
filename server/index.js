@@ -11,7 +11,7 @@ const DATA_DIR = path.join(ROOT_DIR, 'data');
 const STORE_FILE = path.join(DATA_DIR, 'rooms.json');
 const FEEDBACK_FILE = path.join(DATA_DIR, 'feedback.jsonl');
 const PERSIST_ENABLED = process.env.DISABLE_PERSISTENCE !== '1';
-const APP_VERSION = '3.0.0';
+const APP_VERSION = '4.0.0';
 
 // Explicit allowlist of static files served by the HTTP server.
 const STATIC_FILES = new Map([
@@ -19,6 +19,8 @@ const STATIC_FILES = new Map([
   ['/index.html', { rel: 'web/index.html', type: 'text/html; charset=utf-8' }],
   ['/feedback', { rel: 'web/feedback.html', type: 'text/html; charset=utf-8' }],
   ['/feedback.html', { rel: 'web/feedback.html', type: 'text/html; charset=utf-8' }],
+  ['/privacy', { rel: 'web/privacy.html', type: 'text/html; charset=utf-8' }],
+  ['/privacy.html', { rel: 'web/privacy.html', type: 'text/html; charset=utf-8' }],
   ['/styles.css', { rel: 'web/styles.css', type: 'text/css; charset=utf-8' }],
   ['/app.js', { rel: 'web/app.js', type: 'text/javascript; charset=utf-8' }],
   ['/qr.js', { rel: 'web/qr.js', type: 'text/javascript; charset=utf-8' }],
@@ -39,11 +41,35 @@ const SEC_HEADERS = {
 
 const VALID_THEMES = new Set(['obsidian', 'velvet', 'midnight', 'sepia']);
 const VALID_STATUSES = new Set(['none', 'eating', 'brb', 'headphones', 'hyped']);
-const VALID_SFX = new Set(['dun', 'rimshot', 'pop', 'cheer', 'clap', 'buzzer']);
+const VALID_VIBES = new Set(['none', 'cozy', 'hyped', 'mindblown', 'scared', 'laughing', 'sleepy']);
+const VALID_SLOW_MODES = new Set([0, 3, 10, 30]);
+const VALID_SFX = new Set(['dun', 'rimshot', 'pop', 'cheer', 'clap', 'buzzer', 'chime']);
 const VALID_BINGO_PACKS = new Set(['action', 'horror', 'romcom']);
 const RPS_CHOICES = new Set(['stone', 'paper', 'scissors']);
 const RPS_DURATION_MS = 10000;
+const TRIVIA_DURATION_MS = 10000;
 const PERSIST_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+const TRIVIA_BANK = [
+  { q: 'Which film was the first non-English movie to win Best Picture at the Oscars?', opts: ['Roma', 'Parasite', 'Crouching Tiger', 'Life Is Beautiful'], ans: 1, cat: 'Awards' },
+  { q: 'In The Matrix (1999), what color pill lets Neo see the real world?', opts: ['Blue', 'Red', 'Green', 'Gold'], ans: 1, cat: 'Sci-Fi' },
+  { q: 'Who composed the iconic score for Interstellar and Inception?', opts: ['John Williams', 'Hans Zimmer', 'Howard Shore', 'Ennio Morricone'], ans: 1, cat: 'Music' },
+  { q: 'Which Pixar movie features a house lifted by thousands of balloons?', opts: ['Inside Out', 'Up', 'Soul', 'Brave'], ans: 1, cat: 'Animation' },
+  { q: 'What is the name of the fictional African nation in Black Panther?', opts: ['Latveria', 'Genosha', 'Wakanda', 'Sokovia'], ans: 2, cat: 'Action' },
+  { q: 'In Spirited Away, what kind of creature is Haku revealed to be?', opts: ['Fox spirit', 'River dragon', 'Cat demon', 'Forest owl'], ans: 1, cat: 'Animation' },
+  { q: 'Which director created both Jurassic Park and Schindler’s List in 1993?', opts: ['James Cameron', 'Steven Spielberg', 'Ridley Scott', 'Christopher Nolan'], ans: 1, cat: 'Classics' },
+  { q: 'What object spins to test reality in Inception?', opts: ['Pocket watch', 'Metal top', 'Gold coin', 'Glass die'], ans: 1, cat: 'Sci-Fi' },
+  { q: 'Which horror classic popularized the question "What’s your favorite scary movie?"', opts: ['Halloween', 'Scream', 'The Ring', 'A Nightmare on Elm Street'], ans: 1, cat: 'Horror' },
+  { q: 'In Toy Story, what is the name of the kid who owns Woody and Buzz?', opts: ['Sid', 'Andy', 'Tommy', 'Billy'], ans: 1, cat: 'Animation' },
+  { q: 'Which movie features the famous line "Here’s looking at you, kid"?', opts: ['Gone with the Wind', 'Casablanca', 'Citizen Kane', 'Sunset Blvd.'], ans: 1, cat: 'Classics' },
+  { q: 'In The Lord of the Rings, where must the One Ring be destroyed?', opts: ['Mirkwood', 'Rivendell', 'Mount Doom', 'Helm’s Deep'], ans: 2, cat: 'Fantasy' },
+  { q: 'What is the highest-grossing animated film studio behind Frozen?', opts: ['DreamWorks', 'Walt Disney Animation', 'Illumination', 'Laika'], ans: 1, cat: 'Animation' },
+  { q: 'In Back to the Future, what speed must the DeLorean reach to time travel?', opts: ['65 mph', '77 mph', '88 mph', '99 mph'], ans: 2, cat: 'Sci-Fi' },
+  { q: 'Which 2019 thriller introduced the Joker on a famous Bronx staircase?', opts: ['Logan', 'Joker', 'Taxi Driver', 'Se7en'], ans: 1, cat: 'Drama' },
+  { q: 'Who voices Donkey in the Shrek movie series?', opts: ['Chris Rock', 'Eddie Murphy', 'Kevin Hart', 'Jack Black'], ans: 1, cat: 'Comedy' },
+  { q: 'In Spider-Man: Into the Spider-Verse, who is the main young Spider-Man?', opts: ['Ben Reilly', 'Miles Morales', 'Miguel O’Hara', 'Peter Porker'], ans: 1, cat: 'Action' },
+  { q: 'Which film introduced the term "bullet time" to modern cinema?', opts: ['Blade', 'The Matrix', 'Equilibrium', 'Minority Report'], ans: 1, cat: 'Sci-Fi' }
+];
 
 const rooms = new Map();
 const persistedRooms = new Map();
@@ -92,11 +118,16 @@ function serializeRoomForStore(r) {
     theme: VALID_THEMES.has(r.theme) ? r.theme : 'obsidian',
     lockControls: !!r.lockControls,
     autoPauseBuffer: !!r.autoPauseBuffer,
+    slowModeSec: VALID_SLOW_MODES.has(r.slowModeSec) ? r.slowModeSec : 0,
     isPublic: !!r.isPublic,
     passwordHash: r.passwordHash || '',
     queue: r.queue.slice(0, 30),
     watchlist: r.watchlist.slice(0, 50),
     bookmarks: r.bookmarks.slice(-40),
+    ratings: Array.isArray(r.ratings) ? r.ratings.slice(-50) : [],
+    diary: Array.isArray(r.diary) ? r.diary.slice(-40) : [],
+    rpsScores: r.rpsScores || {},
+    triviaScores: r.triviaScores || {},
     polls: r.polls.slice(-10),
     predictions: r.predictions.slice(-10),
     chatHistory: r.chatHistory.slice(-60),
@@ -204,7 +235,9 @@ function roomPeersSummary(room) {
     avatar: p.avatar || '',
     avatarColor: p.avatarColor || '',
     status: p.status || 'none',
+    vibe: p.vibe || 'none',
     isHost: p.id === room.hostId,
+    isCoHost: room.coHosts.has(p.id),
     ready: !!p.ready,
     handRaised: !!p.handRaised,
     inVoice: !!p.inVoice,
@@ -218,10 +251,12 @@ function roomPeersSummary(room) {
 function roomSettingsSummary(room) {
   return {
     hostId: room.hostId,
+    coHosts: [...room.coHosts],
     title: room.title || '',
     theme: VALID_THEMES.has(room.theme) ? room.theme : 'obsidian',
     lockControls: !!room.lockControls,
     autoPauseBuffer: !!room.autoPauseBuffer,
+    slowModeSec: VALID_SLOW_MODES.has(room.slowModeSec) ? room.slowModeSec : 0,
     isPublic: !!room.isPublic,
     hasPassword: !!room.passwordHash
   };
@@ -268,9 +303,11 @@ function getOrCreateRoom(code) {
       title: clean(saved.title || '', 60),
       theme: VALID_THEMES.has(saved.theme) ? saved.theme : 'obsidian',
       hostId: null,
+      coHosts: new Set(),
       passwordHash: typeof saved.passwordHash === 'string' ? saved.passwordHash : '',
       lockControls: !!saved.lockControls,
       autoPauseBuffer: !!saved.autoPauseBuffer,
+      slowModeSec: VALID_SLOW_MODES.has(saved.slowModeSec) ? saved.slowModeSec : 0,
       isPublic: !!saved.isPublic,
       peers: new Map(),
       state: null,
@@ -279,6 +316,10 @@ function getOrCreateRoom(code) {
       queue: Array.isArray(saved.queue) ? saved.queue.slice(0, 30) : [],
       watchlist: Array.isArray(saved.watchlist) ? saved.watchlist.slice(0, 50) : [],
       bookmarks: Array.isArray(saved.bookmarks) ? saved.bookmarks.slice(-40) : [],
+      ratings: Array.isArray(saved.ratings) ? saved.ratings.slice(-50) : [],
+      diary: Array.isArray(saved.diary) ? saved.diary.slice(-40) : [],
+      rpsScores: saved.rpsScores && typeof saved.rpsScores === 'object' ? { ...saved.rpsScores } : {},
+      triviaScores: saved.triviaScores && typeof saved.triviaScores === 'object' ? { ...saved.triviaScores } : {},
       heatmap: [], // recent { t: sec, e: emoji, at: ms } (capped at 120)
       polls: Array.isArray(saved.polls) ? saved.polls.slice(-10) : [],
       predictions: Array.isArray(saved.predictions) ? saved.predictions.slice(-10) : [],
@@ -292,6 +333,10 @@ function getOrCreateRoom(code) {
       stream: null,
       rps: null,
       rpsTimer: null,
+      trivia: null,
+      triviaTimer: null,
+      lastTriviaIdx: -1,
+      wheel: null,
       stats,
       seq: 0
     };
@@ -357,6 +402,7 @@ function serializeRps(room, reveal = false) {
     endsAt: rps.endsAt,
     pickedIds,
     pickedNames,
+    rpsScores: room.rpsScores || {},
     participantCount: Math.max(room.peers.size, pickedIds.length)
   };
   if (reveal || rps.status === 'result') {
@@ -415,19 +461,87 @@ function resolveRps(room, roundId) {
     }
   }
 
+  if (rps.outcome === 'win' && rps.winners.length) {
+    room.rpsScores = room.rpsScores || {};
+    for (const w of rps.winners) {
+      room.rpsScores[w.name] = (room.rpsScores[w.name] || 0) + 1;
+    }
+    scheduleSave();
+  }
+
   const payload = serializeRps(room, true);
   broadcast(room, { t: 'rps-result', rps: payload });
   broadcast(room, { t: 'chat', name: '•', system: true, text: `Stone · Paper · Scissors: ${rps.headline}` });
 }
 
+function serializeTrivia(room, reveal = false) {
+  const tr = room.trivia;
+  if (!tr) return null;
+  const answeredIds = [...tr.answers.keys()];
+  const answeredNames = [...tr.answers.values()].map(a => a.name);
+  const base = {
+    id: tr.id,
+    status: tr.status,
+    cat: tr.cat,
+    q: tr.q,
+    opts: tr.opts,
+    startedBy: tr.startedBy,
+    startedAt: tr.startedAt,
+    endsAt: tr.endsAt,
+    answeredIds,
+    answeredNames,
+    scores: room.triviaScores || {}
+  };
+  if (reveal || tr.status === 'result') {
+    base.ans = tr.ans;
+    base.answers = [...tr.answers.values()];
+    base.winners = tr.winners || [];
+    base.headline = tr.headline || '';
+  }
+  return base;
+}
+
+function resolveTrivia(room, roundId) {
+  const tr = room.trivia;
+  if (!tr || tr.id !== roundId || tr.status !== 'answering') return;
+  clearTimeout(room.triviaTimer);
+  room.triviaTimer = null;
+  tr.status = 'result';
+  room.triviaScores = room.triviaScores || {};
+  const winners = [];
+  for (const a of tr.answers.values()) {
+    const rec = room.triviaScores[a.name] || { points: 0, streak: 0 };
+    if (a.idx === tr.ans) {
+      rec.streak = (rec.streak || 0) + 1;
+      rec.points = (rec.points || 0) + 100 + Math.min(50, (rec.streak - 1) * 10);
+      winners.push(a.name);
+    } else {
+      rec.streak = 0;
+    }
+    room.triviaScores[a.name] = rec;
+  }
+  tr.winners = winners;
+  tr.headline = winners.length
+    ? `${winners.join(', ')} nailed it!`
+    : `Answer: ${tr.opts[tr.ans]}`;
+  scheduleSave();
+  broadcast(room, { t: 'trivia-result', trivia: serializeTrivia(room, true) });
+  broadcast(room, { t: 'chat', name: '•', system: true, text: `Trivia: ${tr.headline} (${tr.opts[tr.ans]})` });
+}
+
+function isPrivileged(room, peerId) {
+  return room.hostId === peerId || room.coHosts.has(peerId);
+}
+
 function canControl(room, peerId) {
-  return !room.lockControls || room.hostId === peerId;
+  return !room.lockControls || isPrivileged(room, peerId);
 }
 
 function assignNextHost(room) {
   if (room.hostId && room.peers.has(room.hostId)) return;
   const first = room.peers.keys().next();
   room.hostId = first.done ? null : first.value;
+  if (room.hostId) room.coHosts.delete(room.hostId);
 }
 
 function pushChat(room, msg) {
@@ -443,6 +557,7 @@ function removePeerFromRoom(room, peerId, silent = false) {
   const existing = room.peers.get(peerId);
   if (!existing) return;
   room.peers.delete(peerId);
+  room.coHosts.delete(peerId);
 
   const wasStreaming = room.stream && room.stream.hostId === peerId;
   if (wasStreaming && !silent) {
@@ -458,7 +573,9 @@ function removePeerFromRoom(room, peerId, silent = false) {
     }
   } else {
     clearTimeout(room.rpsTimer);
+    clearTimeout(room.triviaTimer);
     room.rpsTimer = null;
+    room.triviaTimer = null;
     persistedRooms.set(room.code, serializeRoomForStore(room));
     scheduleSave();
     rooms.delete(room.code);
@@ -669,7 +786,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req, 4096);
       const rating = Math.min(5, Math.max(1, Math.round(Number(body.rating) || 0)));
       const message = clean(body.message || '', 800).trim();
-      const category = ['feature', 'bug', 'ux', 'other'].includes(body.category) ? body.category : 'other';
+      const category = ['feature', 'bug', 'ux', 'safety', 'other'].includes(body.category) ? body.category : 'other';
       const room = clean(body.room || '', 48).trim();
       const name = clean(body.name || 'Anonymous', 32).trim();
       if (!message && !rating) {
@@ -924,6 +1041,8 @@ wss.on('connection', (ws, req) => {
         avatar,
         avatarColor,
         status: prevState?.status || 'none',
+        vibe: 'none',
+        lastChatAt: 0,
         replaced: false,
         ready: prevState?.ready || false,
         inVoice: false, // fresh socket must re-negotiate WebRTC voice
@@ -958,6 +1077,12 @@ wss.on('connection', (ws, req) => {
         queue: room.queue,
         watchlist: room.watchlist,
         bookmarks: room.bookmarks,
+        ratings: room.ratings.slice(-50),
+        diary: room.diary.slice(-40),
+        rpsScores: room.rpsScores || {},
+        trivia: room.trivia ? serializeTrivia(room, room.trivia.status === 'result') : null,
+        triviaScores: room.triviaScores || {},
+        wheel: room.wheel || null,
         heatmap: room.heatmap.slice(-120),
         polls: room.polls,
         predictions: room.predictions,
@@ -1012,6 +1137,9 @@ wss.on('connection', (ws, req) => {
       if (typeof message.status === 'string' && VALID_STATUSES.has(message.status)) {
         peer.status = message.status;
       }
+      if (typeof message.vibe === 'string' && VALID_VIBES.has(message.vibe)) {
+        peer.vibe = message.vibe;
+      }
       broadcastPeers(room);
       return;
     }
@@ -1021,6 +1149,9 @@ wss.on('connection', (ws, req) => {
       if (typeof message.lockControls === 'boolean') room.lockControls = message.lockControls;
       if (typeof message.autoPauseBuffer === 'boolean') room.autoPauseBuffer = message.autoPauseBuffer;
       if (typeof message.isPublic === 'boolean') room.isPublic = message.isPublic;
+      if (message.slowModeSec !== undefined && VALID_SLOW_MODES.has(Number(message.slowModeSec))) {
+        room.slowModeSec = Number(message.slowModeSec);
+      }
       if (typeof message.password === 'string') {
         const trimmed = clean(message.password, 64);
         room.passwordHash = trimmed ? hashPassword(trimmed) : '';
@@ -1057,15 +1188,28 @@ wss.on('connection', (ws, req) => {
       const target = room.peers.get(targetId);
       if (!target || targetId === peerId) return;
       room.hostId = targetId;
+      room.coHosts.delete(targetId);
       broadcastPeers(room);
       broadcast(room, { t: 'chat', name: '•', system: true, text: `${peer.name} made ${target.name} the host.` });
       return;
     }
 
-    if (type === 'kick') {
+    if (type === 'cohost-toggle') {
       if (room.hostId !== peerId) return;
       const targetId = clean(message.targetId, 32);
-      if (!targetId || targetId === peerId) return;
+      const target = room.peers.get(targetId);
+      if (!target || targetId === peerId) return;
+      const added = !room.coHosts.has(targetId);
+      if (added) room.coHosts.add(targetId); else room.coHosts.delete(targetId);
+      broadcastPeers(room);
+      broadcast(room, { t: 'chat', name: '•', system: true, text: added ? `${target.name} is now a Co-Host.` : `${target.name} is no longer a Co-Host.` });
+      return;
+    }
+
+    if (type === 'kick') {
+      if (!isPrivileged(room, peerId)) return;
+      const targetId = clean(message.targetId, 32);
+      if (!targetId || targetId === peerId || targetId === room.hostId) return;
       const target = room.peers.get(targetId);
       if (!target) return;
       send(target.ws, { t: 'kicked', byName: peer.name });
@@ -1076,7 +1220,7 @@ wss.on('connection', (ws, req) => {
     }
 
     if (type === 'chat-clear') {
-      if (room.hostId !== peerId) return;
+      if (!isPrivileged(room, peerId)) return;
       room.chatHistory = [];
       room.pinnedMsg = null;
       scheduleSave();
@@ -1094,6 +1238,13 @@ wss.on('connection', (ws, req) => {
       if (++counts.chat > 15) return;
       const text = clean(message.text, 400).trim();
       if (!text) return;
+      if (room.slowModeSec > 0 && !isPrivileged(room, peerId)) {
+        const waitMs = peer.lastChatAt + room.slowModeSec * 1000 - Date.now();
+        if (waitMs > 0) {
+          return send(ws, { t: 'chat-error', message: `Slow mode is on — wait ${Math.ceil(waitMs / 1000)}s.` });
+        }
+      }
+      peer.lastChatAt = Date.now();
       const payload = {
         t: 'chat',
         id: safeId(5),
@@ -1115,6 +1266,35 @@ wss.on('connection', (ws, req) => {
       }
       pushChat(room, payload);
       return broadcast(room, payload);
+    }
+
+    if (type === 'msg-edit') {
+      const msgId = clean(message.id, 20);
+      const nextText = clean(message.text, 400).trim();
+      if (!msgId || !nextText) return;
+      const target = room.chatHistory.find(m => m.id === msgId);
+      if (!target) return;
+      if (target.from !== peerId && !(peer.clientId && target.clientId === peer.clientId)) return;
+      target.text = nextText;
+      target.edited = true;
+      scheduleSave();
+      broadcast(room, { t: 'msg-edit', id: msgId, text: nextText, edited: true });
+      return;
+    }
+
+    if (type === 'msg-delete') {
+      const msgId = clean(message.id, 20);
+      if (!msgId) return;
+      const idx = room.chatHistory.findIndex(m => m.id === msgId);
+      if (idx < 0) return;
+      const target = room.chatHistory[idx];
+      const mine = target.from === peerId || (peer.clientId && target.clientId === peer.clientId);
+      if (!mine && !isPrivileged(room, peerId)) return;
+      room.chatHistory.splice(idx, 1);
+      if (room.pinnedMsg?.id === msgId) { room.pinnedMsg = null; broadcast(room, { t: 'msg-pin', pin: null }); }
+      scheduleSave();
+      broadcast(room, { t: 'msg-delete', id: msgId });
+      return;
     }
 
     if (type === 'msg-react') {
@@ -1232,7 +1412,7 @@ wss.on('connection', (ws, req) => {
     if (type === 'poll-close') {
       const poll = room.polls.find(p => p.id === clean(message.pollId, 16));
       if (!poll) return;
-      if (room.hostId !== peerId && poll.byId !== peerId) return;
+      if (!isPrivileged(room, peerId) && poll.byId !== peerId) return;
       poll.closed = true;
       scheduleSave();
       broadcast(room, { t: 'poll', poll });
@@ -1504,6 +1684,101 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
+    // Fun feature: Live Movie Trivia Blitz (10s countdown + scoreboard)
+    if (type === 'trivia-start') {
+      clearTimeout(room.triviaTimer);
+      room.triviaTimer = null;
+      let idx = Math.floor(Math.random() * TRIVIA_BANK.length);
+      if (TRIVIA_BANK.length > 1 && idx === room.lastTriviaIdx) idx = (idx + 1) % TRIVIA_BANK.length;
+      room.lastTriviaIdx = idx;
+      const item = TRIVIA_BANK[idx];
+      const roundId = safeId(4);
+      const now = Date.now();
+      room.trivia = {
+        id: roundId,
+        status: 'answering',
+        cat: item.cat,
+        q: item.q,
+        opts: item.opts,
+        ans: item.ans,
+        startedBy: peer.name,
+        startedAt: now,
+        endsAt: now + TRIVIA_DURATION_MS,
+        answers: new Map(),
+        winners: [],
+        headline: ''
+      };
+      room.triviaTimer = setTimeout(() => resolveTrivia(room, roundId), TRIVIA_DURATION_MS + 100);
+      broadcast(room, { t: 'trivia', trivia: serializeTrivia(room, false) });
+      broadcast(room, { t: 'chat', name: '•', system: true, text: `${peer.name} started Movie Trivia (${item.cat}) — 10s to answer!` });
+      return;
+    }
+
+    if (type === 'trivia-answer') {
+      const tr = room.trivia;
+      if (!tr || tr.status !== 'answering') return;
+      if (Date.now() > tr.endsAt + 200) return resolveTrivia(room, tr.id);
+      const idx = Number(message.idx);
+      if (!Number.isInteger(idx) || idx < 0 || idx > 3) return;
+      tr.answers.set(peerId, { id: peerId, name: peer.name, idx });
+      broadcast(room, { t: 'trivia', trivia: serializeTrivia(room, false) });
+      if (room.peers.size >= 2 && tr.answers.size >= room.peers.size) {
+        resolveTrivia(room, tr.id);
+      }
+      return;
+    }
+
+    // Fun feature: Synced Spin the Movie Wheel (server picks authoritative slice so all peers land identically)
+    if (type === 'wheel-spin') {
+      const rawOpts = Array.isArray(message.options) ? message.options : [];
+      const options = rawOpts.map(o => clean(o, 48).trim()).filter(Boolean).slice(0, 12);
+      if (options.length < 2) return;
+      const winIdx = crypto.randomInt(0, options.length);
+      const extraTurns = 5 + crypto.randomInt(0, 3);
+      const spin = {
+        id: safeId(4),
+        options,
+        winIdx,
+        winner: options[winIdx],
+        extraTurns,
+        by: peer.name,
+        at: Date.now()
+      };
+      room.wheel = spin;
+      broadcast(room, { t: 'wheel-result', wheel: spin });
+      broadcast(room, { t: 'chat', name: '•', system: true, text: `${peer.name} spun the Movie Wheel → "${spin.winner}"!` });
+      return;
+    }
+
+    // Fun feature: Movie Night Rate & Review + Persistent Room Diary
+    if (type === 'rate-submit') {
+      const stars = Math.min(5, Math.max(1, Math.round(Number(message.stars) || 0)));
+      const movieTitle = clean(message.movieTitle || room.videoMeta?.title || room.stream?.title || 'Movie Night', 100).trim();
+      const note = clean(message.note || '', 180).trim();
+      if (!stars) return;
+      const entry = { id: safeId(4), movieTitle, by: peer.name, stars, note, at: Date.now() };
+      room.ratings.push(entry);
+      if (room.ratings.length > 50) room.ratings.shift();
+
+      // Update Room Diary aggregate for this movie title
+      const match = room.diary.find(d => d.title.toLowerCase() === movieTitle.toLowerCase());
+      const sameTitleRatings = room.ratings.filter(r => r.movieTitle.toLowerCase() === movieTitle.toLowerCase());
+      const avg = Math.round((sameTitleRatings.reduce((s, r) => s + r.stars, 0) / Math.max(1, sameTitleRatings.length)) * 10) / 10;
+      if (match) {
+        match.avgRating = avg;
+        match.votes = sameTitleRatings.length;
+        match.at = Date.now();
+        if (note) match.lastNote = `${peer.name}: ${note}`;
+      } else {
+        room.diary.unshift({ id: safeId(4), title: movieTitle, avgRating: avg, votes: sameTitleRatings.length, by: peer.name, lastNote: note ? `${peer.name}: ${note}` : '', at: Date.now() });
+        if (room.diary.length > 40) room.diary.pop();
+      }
+      scheduleSave();
+      broadcast(room, { t: 'ratings', ratings: room.ratings.slice(-50), diary: room.diary.slice(-40), latest: entry });
+      broadcast(room, { t: 'chat', name: '•', system: true, text: `${peer.name} rated "${movieTitle}" ${'★'.repeat(stars)}${note ? ` — "${note}"` : ''}` });
+      return;
+    }
+
     // Background P2P Episode Transfer (WebRTC DataChannel signaling)
     if (type === 'file-offer') {
       const name = clean(message.name, 160).trim() || 'movie.mp4';
@@ -1660,7 +1935,9 @@ server.on('error', err => console.error('HTTP server error:', err));
 const shutdown = () => {
   for (const r of rooms.values()) {
     clearTimeout(r.rpsTimer);
+    clearTimeout(r.triviaTimer);
     r.rpsTimer = null;
+    r.triviaTimer = null;
   }
   flushStore();
   clearInterval(heartbeatInterval);

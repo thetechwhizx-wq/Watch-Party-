@@ -58,6 +58,13 @@
   let activeTab = 'chat', pendingChatUnread = 0, pendingDemoAutoStart = false;
   let currentLocalFile = null, fbRating = 5, lastDriftMs = 0;
   let activeRps = null, rpsTickTimer = null, localRpsResolveTimer = null, myRpsChoice = '', lastRpsRoundId = '';
+  let myVibe = 'none', rpsScores = {}, triviaScores = {}, activeTrivia = null, triviaTickTimer = null, localTriviaTimer = null, myTriviaIdx = -1, lastTriviaId = '';
+  let ratings = [], diary = [], movieRateStars = 5, picMirror = false, loopA = null, loopB = null;
+  let sleepInterval = null, sleepEndsAt = 0, upNextTimer = null, upNextEndsAt = 0;
+  let ambientNodes = null, ambientType = 'off', wheelAngle = 0, wheelSpinning = false, lastWheelWinner = '';
+  const mutedChatPeers = new Set();
+  const knownPeerIds = new Set();
+  let hasInitialPeers = false;
   const typingPeers = new Map(); // id -> name
   const msgEls = new Map(); // msgId -> DOM element
   const msgDataMap = new Map(); // msgId -> message payload
@@ -200,6 +207,7 @@
     $('recapModal').hidden = true;
     $('shortcutsModal').hidden = true;
     $('feedbackModal').hidden = true;
+    if ($('privacyModal')) $('privacyModal').hidden = true;
   }
 
   function switchTab(name) {
@@ -298,14 +306,19 @@
     const c = Number($('picContrast').value) || 1;
     const s = Number($('picSat').value) || 1;
     const w = Number($('picWarm').value) || 0;
+    const z = Number($('picZoom')?.value) || 1;
     target.style.filter = (b === 1 && c === 1 && s === 1 && w === 0)
       ? ''
       : `brightness(${b}) contrast(${c}) saturate(${s}) sepia(${w})`;
+    target.style.transform = (z === 1 && !picMirror)
+      ? ''
+      : `scale(${z}) scaleX(${picMirror ? -1 : 1})`;
     target.style.objectFit = $('picFit').value || 'contain';
     $('picBrightVal').textContent = `${Math.round(b * 100)}%`;
     $('picContrastVal').textContent = `${Math.round(c * 100)}%`;
     $('picSatVal').textContent = `${Math.round(s * 100)}%`;
     $('picWarmVal').textContent = `${Math.round(w * 100)}%`;
+    if ($('picZoomVal')) $('picZoomVal').textContent = `${Math.round(z * 100)}%`;
   }
 
   function renderTimelineDecorations() {
@@ -384,7 +397,14 @@
     const size = $('subSize')?.value || '1.05em';
     const color = $('subColor')?.value || '#ffffff';
     const bg = $('subBg')?.value || 'rgba(11,13,18,0.88)';
-    $('subStyleTag').textContent = `#screen video::cue { font-size: ${size}; color: ${color}; background: ${bg}; }`;
+    const font = $('subFont')?.value || 'sans-serif';
+    const pos = $('subOffsetY')?.value || 'auto';
+    $('subStyleTag').textContent = `#screen video::cue { font-size: ${size}; color: ${color}; background: ${bg}; font-family: ${font}; text-shadow: 0 2px 4px rgba(0,0,0,0.85); }`;
+    if (player instanceof HTMLVideoElement && player.textTracks?.[0]?.cues) {
+      for (const cue of player.textTracks[0].cues) {
+        try { cue.line = pos === 'auto' ? 'auto' : Number(pos); } catch {}
+      }
+    }
   }
 
   function updateMediaSession(title) {
@@ -774,6 +794,9 @@
       el.className = 'msg sys'; el.textContent = m.text;
     } else {
       el.className = isMine ? 'msg mine' : 'msg';
+      if (m.edited) el.classList.add('edited-mark');
+      if (m.name && mutedChatPeers.has(m.name.toLowerCase())) el.classList.add('muted-peer');
+      if (m.name) el.dataset.senderName = m.name.toLowerCase();
       if (m.id) { el.dataset.msgId = m.id; msgEls.set(m.id, el); msgDataMap.set(m.id, m); }
 
       if (m.replyTo?.text) {
@@ -792,6 +815,7 @@
       head.append(sw, t);
 
       const body = document.createElement('div');
+      body.className = 'msg-body';
       if (Number.isFinite(m.timestamp)) {
         const chip = document.createElement('button');
         chip.type = 'button'; chip.className = 'ts-chip'; chip.textContent = fmtTime(m.timestamp);
@@ -817,6 +841,21 @@
         const pin = document.createElement('button'); pin.type = 'button'; pin.className = 'msg-act-btn'; pin.textContent = '📌';
         pin.title = 'Pin message'; pin.onclick = () => send({ t: 'msg-pin', id: m.id });
         actions.append(rep, pin);
+        if (isMine) {
+          const ed = document.createElement('button'); ed.type = 'button'; ed.className = 'msg-act-btn'; ed.textContent = '✎';
+          ed.title = 'Edit message'; ed.onclick = () => {
+            const cur = msgDataMap.get(m.id)?.text || m.text || '';
+            const next = prompt('Edit message:', cur);
+            if (next && next.trim() && next.trim() !== cur) send({ t: 'msg-edit', id: m.id, text: next.trim() });
+          };
+          actions.append(ed);
+        }
+        const iAmMod = isHost || (Array.isArray(roomSettings.coHosts) && roomSettings.coHosts.includes(myId));
+        if (isMine || iAmMod) {
+          const del = document.createElement('button'); del.type = 'button'; del.className = 'msg-act-btn'; del.textContent = '🗑';
+          del.title = 'Delete message'; del.onclick = () => send({ t: 'msg-delete', id: m.id });
+          actions.append(del);
+        }
         el.append(actions);
         if (m.reactions) renderMsgReactions(el, m.id, m.reactions);
       }
@@ -1009,13 +1048,47 @@
     });
   }
 
+  const VIBE_LABELS = { none: '', cozy: '☕ Cozy', laughing: '😂 Laughing', scared: '😱 Scared', mindblown: '🤯 Mind-blown', sleepy: '😴 Sleepy', hyped: '🔥 Hyped' };
+
+  function playJoinChime() {
+    if (!$('joinChimeCheck')?.checked) return;
+    try {
+      const ctx = ensureAudioCtx(); if (!ctx) return;
+      const now = ctx.currentTime;
+      const o1 = ctx.createOscillator(), o2 = ctx.createOscillator(), g = ctx.createGain();
+      o1.type = 'sine'; o2.type = 'sine';
+      o1.frequency.setValueAtTime(523.25, now);
+      o2.frequency.setValueAtTime(659.25, now + 0.09);
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.09, now + 0.03);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
+      o1.connect(g); o2.connect(g); g.connect(ctx.destination);
+      o1.start(now); o2.start(now + 0.09); o1.stop(now + 0.25); o2.stop(now + 0.44);
+    } catch {}
+  }
+
   function renderPeers() {
-    const displayPeers = peers.length ? peers : [{ id: myId || 'local', name: myName || 'You', avatar: myAvatar, status: myStatus, isHost: true, ready: myReady, handRaised: myHandRaised, inVoice: false, streaming: false }];
+    const displayPeers = peers.length ? peers : [{ id: myId || 'local', name: myName || 'You', avatar: myAvatar, status: myStatus, vibe: myVibe, isHost: true, isCoHost: false, ready: myReady, handRaised: myHandRaised, inVoice: false, streaming: false }];
+    // Play subtle join chime when a new peer enters after initial sync
+    if (peers.length && hasInitialPeers) {
+      for (const p of peers) {
+        if (p.id !== myId && !knownPeerIds.has(p.id)) { playJoinChime(); break; }
+      }
+    }
+    if (peers.length) {
+      hasInitialPeers = true;
+      knownPeerIds.clear();
+      for (const p of peers) knownPeerIds.add(p.id);
+    }
+
     $('peerCount').textContent = String(displayPeers.length);
     isHost = peers.length ? roomSettings.hostId === myId : true;
+    const iAmCoHost = Array.isArray(roomSettings.coHosts) && roomSettings.coHosts.includes(myId);
+    const iAmMod = isHost || iAmCoHost;
     $('hostDrawer').hidden = !isHost;
-    $('hostBadgePill').hidden = !isHost;
-    $('clearChatBtn').hidden = !isHost;
+    $('hostBadgePill').hidden = !iAmMod;
+    $('hostBadgePill').textContent = isHost ? 'You are Host' : 'Co-Host';
+    $('clearChatBtn').hidden = !iAmMod;
     $('roomLockIcon').hidden = !roomSettings.hasPassword;
     const shownRoomName = roomSettings.title || roomDisplayName || 'Movie Night';
     roomDisplayName = shownRoomName;
@@ -1023,6 +1096,7 @@
     $('roomTitleText').textContent = shownRoomName;
     $('lockControls').checked = !!roomSettings.lockControls;
     $('autoPauseBuffer').checked = !!roomSettings.autoPauseBuffer;
+    if ($('slowModeSel')) $('slowModeSel').value = String(roomSettings.slowModeSec || 0);
     if ($('isPublicRoom')) $('isPublicRoom').checked = !!roomSettings.isPublic;
     if (document.activeElement !== $('setRoomTitle')) $('setRoomTitle').value = roomSettings.title || '';
     if (roomSettings.theme) applyTheme(roomSettings.theme);
@@ -1047,7 +1121,8 @@
       else if (p.handRaised) subParts.push('Hand raised');
       else if (p.ready) subParts.push('Ready ✓');
       else if (p.status && p.status !== 'none') subParts.push(STATUS_LABELS[p.status] || p.status);
-      else subParts.push(p.isHost ? 'Host' : 'Viewer');
+      else subParts.push(p.isHost ? 'Host' : p.isCoHost ? 'Co-Host' : 'Viewer');
+      if (p.vibe && VIBE_LABELS[p.vibe]) subParts.push(VIBE_LABELS[p.vibe]);
       if (p.inVoice) subParts.push(p.muted ? 'Mic muted' : 'In voice');
       const sub = document.createElement('span'); sub.className = 'peer-sub'; sub.textContent = subParts.join(' · ');
       nc.append(nm, sub);
@@ -1056,12 +1131,45 @@
       const act = document.createElement('div'); act.className = 'media-btns';
       if (p.handRaised) { const hb = document.createElement('span'); hb.className = 'hand-badge'; hb.textContent = '✋'; hb.title = 'Hand raised'; act.append(hb); }
       if (p.isHost) { const crown = document.createElement('span'); crown.className = 'peer-tag'; crown.textContent = '★'; crown.title = 'Room Host'; act.append(crown); }
+      else if (p.isCoHost) { const ch = document.createElement('span'); ch.className = 'peer-tag cohost-tag'; ch.textContent = 'MOD'; ch.title = 'Co-Host'; act.append(ch); }
+
+      if (p.id !== myId && p.id !== 'local') {
+        const lowerNm = (p.name || '').toLowerCase();
+        const isChatMuted = mutedChatPeers.has(lowerNm);
+        const cm = document.createElement('button'); cm.type = 'button'; cm.className = 'kick-btn';
+        cm.textContent = isChatMuted ? '👁' : '🚫';
+        cm.title = isChatMuted ? `Unmute ${p.name} in chat` : `Hide ${p.name}'s chat messages`;
+        cm.onclick = () => {
+          if (mutedChatPeers.has(lowerNm)) mutedChatPeers.delete(lowerNm); else mutedChatPeers.add(lowerNm);
+          document.querySelectorAll('#log .msg[data-sender-name]').forEach(el => {
+            el.classList.toggle('muted-peer', mutedChatPeers.has(el.dataset.senderName));
+          });
+          renderPeers();
+          toast(mutedChatPeers.has(lowerNm) ? `Muted ${p.name} in chat` : `Unmuted ${p.name} in chat`);
+        };
+        const rep = document.createElement('button'); rep.type = 'button'; rep.className = 'kick-btn';
+        rep.textContent = '⚑'; rep.title = `Report ${p.name}`;
+        rep.onclick = () => {
+          $('fbCategory').value = 'safety';
+          $('fbMessage').value = `Report user "${p.name}": `;
+          $('feedbackModal').hidden = false;
+        };
+        act.append(cm, rep);
+      }
+
       if (isHost && p.id !== myId && p.id !== 'local') {
+        const modBtn = document.createElement('button'); modBtn.type = 'button'; modBtn.className = 'kick-btn';
+        modBtn.textContent = p.isCoHost ? '-M' : '+M';
+        modBtn.title = p.isCoHost ? `Remove ${p.name} as Co-Host` : `Make ${p.name} Co-Host`;
+        modBtn.onclick = () => send({ t: 'cohost-toggle', targetId: p.id });
         const makeH = document.createElement('button'); makeH.type = 'button'; makeH.className = 'kick-btn'; makeH.textContent = '↑★'; makeH.title = `Make ${p.name} host`;
         makeH.onclick = () => send({ t: 'transfer-host', targetId: p.id });
+        act.append(modBtn, makeH);
+      }
+      if (iAmMod && !p.isHost && p.id !== myId && p.id !== 'local') {
         const k = document.createElement('button'); k.type = 'button'; k.className = 'kick-btn'; k.textContent = '×'; k.title = `Kick ${p.name}`;
         k.onclick = () => send({ t: 'kick', targetId: p.id });
-        act.append(makeH, k);
+        act.append(k);
       }
       top.append(idBox, act);
       row.append(top);
@@ -1396,7 +1504,7 @@
     v.addEventListener('timeupdate', () => { saveProgress(v.currentTime); updateCinemaControlsUI(); });
     v.addEventListener('play', () => { updateCinemaControlsUI(); wakeControls(); });
     v.addEventListener('pause', () => { saveProgress(v.currentTime, true); updateCinemaControlsUI(); wakeControls(); });
-    v.addEventListener('ended', () => { if (!isLocal && queue.length && isHost) send({ t: 'queue-next' }); });
+    v.addEventListener('ended', () => { if (!isLocal && queue.length) triggerUpNextCountdown(); });
     v.addEventListener('waiting', () => {
       clearTimeout(bufferNoticeTimer);
       bufferNoticeTimer = setTimeout(() => { localIsBuffering = true; send({ t: 'peer-status', status: 'buffering', active: true }); }, 2200);
@@ -2282,6 +2390,9 @@
             $('roomTitleText').textContent = roomDisplayName;
           }
           queue = m.queue || []; watchlist = m.watchlist || []; bookmarks = m.bookmarks || []; heatmap = m.heatmap || [];
+          ratings = m.ratings || []; diary = m.diary || [];
+          if (m.rpsScores) rpsScores = m.rpsScores;
+          if (m.triviaScores) triviaScores = m.triviaScores;
           pinnedMsg = m.pinnedMsg || null;
           if (m.stats) roomStats = m.stats;
           if (Array.isArray(m.bingo)) bingoState = m.bingo;
@@ -2289,9 +2400,11 @@
           if (m.nights) $('nightBadge').textContent = `Night #${m.nights}`;
           if (m.intermissionUntil) applyIntermission(m.intermissionUntil);
           if (m.rps) applyRpsState(m.rps, false);
+          if (m.trivia) applyTriviaState(m.trivia, m.trivia.status === 'result');
           activeStream = m.stream || null;
           if (m.subtitle?.vtt) { currentSubRawVtt = m.subtitle.vtt; currentSubName = m.subtitle.name || 'Subtitles'; subOffsetSec = 0; }
           renderPeers(); renderQueue(); renderWatchlist(); renderBookmarks(); renderBingo(); renderPinned();
+          renderDiary(); renderRatingsBadge(); renderRpsScores(); renderTriviaScores();
           if (Array.isArray(m.chatHistory) && m.chatHistory.length && !$('log').children.length) {
             for (const c of m.chatHistory) addLog(c, true);
           }
@@ -2303,7 +2416,47 @@
           if (m.state) sync?.receive(m.state);
           break;
         case 'rps': applyRpsState(m.rps, false); break;
-        case 'rps-result': applyRpsState(m.rps, true); break;
+        case 'rps-result':
+          if (m.rps?.rpsScores) rpsScores = m.rps.rpsScores;
+          applyRpsState(m.rps, true);
+          renderRpsScores();
+          break;
+        case 'trivia': applyTriviaState(m.trivia, false); break;
+        case 'trivia-result':
+          if (m.trivia?.scores) triviaScores = m.trivia.scores;
+          applyTriviaState(m.trivia, true);
+          renderTriviaScores();
+          break;
+        case 'wheel-result': if (m.wheel) runWheelSpin(m.wheel); break;
+        case 'ratings':
+          ratings = m.ratings || ratings;
+          diary = m.diary || diary;
+          renderDiary(); renderRatingsBadge();
+          break;
+        case 'chat-error': toast(m.message || 'Please wait before sending another message.'); break;
+        case 'msg-edit': {
+          const el = msgEls.get(m.id);
+          const data = msgDataMap.get(m.id);
+          if (data) data.text = m.text;
+          if (el) {
+            el.classList.add('edited-mark');
+            const b = el.querySelector('.msg-body');
+            if (b) {
+              const chip = b.querySelector('.ts-chip');
+              b.replaceChildren();
+              if (chip) b.append(chip);
+              appendRichText(b, m.text);
+            }
+          }
+          break;
+        }
+        case 'msg-delete': {
+          const el = msgEls.get(m.id);
+          if (el) el.remove();
+          msgEls.delete(m.id);
+          msgDataMap.delete(m.id);
+          break;
+        }
         case 'peers': peers = m.peers || []; if (m.settings) roomSettings = m.settings; if (m.stream) activeStream = m.stream; renderPeers(); break;
         case 'queue': queue = m.queue || []; renderQueue(); if (activeTab !== 'queue' && queue.length) $('tabQueueBadge').hidden = false; break;
         case 'watchlist': watchlist = m.watchlist || []; renderWatchlist(); break;
@@ -2461,6 +2614,13 @@
     clearInterval(diagTimer); diagTimer = null; lastStreamDiag = '';
     clearTimeout(skipTimerLeft); clearTimeout(skipTimerRight); clearTimeout(controlsIdleTimer);
     resetRpsUi();
+    clearInterval(triviaTickTimer); triviaTickTimer = null;
+    clearTimeout(localTriviaTimer); localTriviaTimer = null;
+    clearInterval(sleepInterval); sleepInterval = null; sleepEndsAt = 0;
+    clearInterval(upNextTimer); upNextTimer = null; upNextEndsAt = 0;
+    if ($('upNextOverlay')) $('upNextOverlay').hidden = true;
+    if ($('sleepBadge')) $('sleepBadge').textContent = 'Off';
+    stopAmbient();
     $('ambilightGlow').classList.remove('active'); $('ambilightGlow').style.background = '';
     $('room').classList.remove('lights-off', 'theater');
     $('intermissionOverlay').hidden = true;
@@ -2474,8 +2634,9 @@
     myId = null; isHost = false; currentSubRawVtt = ''; currentSubName = ''; subOffsetSec = 0;
     currentLocalFile = null; offeredFile = null; currentMediaKey = '';
     bingoState = Array(9).fill(false); bingoPack = 'action'; myHeadphones = false; voiceMuted = false; voiceDeafened = false;
-    roomSettings = { hostId: null, title: '', theme: 'obsidian', lockControls: false, autoPauseBuffer: false, hasPassword: false };
-    locallyMutedPeers.clear(); peerVolumes.clear(); typingPeers.clear();
+    rpsScores = {}; triviaScores = {}; activeTrivia = null; ratings = []; diary = []; myVibe = 'none';
+    roomSettings = { hostId: null, title: '', theme: 'obsidian', lockControls: false, autoPauseBuffer: false, hasPassword: false, slowModeSec: 0, coHosts: [] };
+    locallyMutedPeers.clear(); peerVolumes.clear(); typingPeers.clear(); mutedChatPeers.clear();
     $('room').hidden = true; $('lobby').hidden = false;
     invitedRoomId = '';
     history.replaceState(null, '', location.pathname);
@@ -3048,6 +3209,7 @@
         title: $('setRoomTitle').value.trim(),
         lockControls: $('lockControls').checked,
         autoPauseBuffer: $('autoPauseBuffer').checked,
+        slowModeSec: Number($('slowModeSel')?.value || 0),
         isPublic: !!$('isPublicRoom')?.checked,
         password: $('setRoomPwd').value
       });
@@ -3077,10 +3239,14 @@
     { cmd: '/ready', desc: 'Toggle ready status' },
     { cmd: '/hand', desc: 'Raise or lower hand' },
     { cmd: '/rps', desc: 'Play Stone · Paper · Scissors (10s)' },
+    { cmd: '/trivia', desc: 'Start 10s Movie Trivia Blitz' },
+    { cmd: '/wheel', desc: 'Spin the Movie Wheel' },
+    { cmd: '/rate', desc: 'Open Rate Tonight’s Movie' },
+    { cmd: '/sleep', desc: 'Auto-pause timer (/sleep 15 | 0)' },
     { cmd: '/skip', desc: 'Skip intro (+85s)' },
     { cmd: '/break', desc: 'Snack break (/break 5)' },
     { cmd: '/theme', desc: 'obsidian | velvet | midnight | sepia' },
-    { cmd: '/clear', desc: 'Clear chat (host)' }
+    { cmd: '/clear', desc: 'Clear chat (host/mod)' }
   ];
   const renderSlashMenu = val => {
     const menu = $('slashMenu'); if (!menu) return;
@@ -3118,6 +3284,10 @@
     if (cmd === '/ready') { $('readyBtn').click(); return true; }
     if (cmd === '/hand') { $('raiseHandBtn')?.click(); return true; }
     if (cmd === '/rps') { startRpsRound(); switchTab('play'); return true; }
+    if (cmd === '/trivia') { switchTab('play'); $('triviaStartBtn')?.click(); return true; }
+    if (cmd === '/wheel') { switchTab('play'); $('wheelSpinBtn')?.click(); return true; }
+    if (cmd === '/rate') { switchTab('play'); $('movieRateNote')?.focus(); return true; }
+    if (cmd === '/sleep') { const m = arg === '' ? 15 : Math.min(180, Math.max(0, parseInt(arg, 10) || 0)); updateSleepTimer(m); return true; }
     if (cmd === '/skip') { $('ccSkipIntroBtn')?.click(); return true; }
     if (cmd === '/break') { const m = Math.min(30, Math.max(1, parseInt(arg, 10) || 5)); if (ws && ws.readyState === 1) send({ t: 'intermission', minutes: m }); else applyIntermission(Date.now() + m * 60000, myName || 'You'); return true; }
     if (cmd === '/theme' && ['obsidian', 'velvet', 'midnight', 'sepia'].includes(arg.toLowerCase())) { applyTheme(arg.toLowerCase()); send({ t: 'room-meta', theme: arg.toLowerCase() }); return true; }
@@ -3442,6 +3612,475 @@
       }
     };
   });
+
+  // ---------- v4.0 App-Store Feature Suite (18+ wired features) ----------
+
+  // 1. Onboarding 3-Step Tip (dismissible, persisted locally)
+  if (!safeGet(localStorage, 'wp_onboard_done') && $('onboardTip')) {
+    $('onboardTip').hidden = false;
+  }
+  if ($('dismissOnboardBtn')) {
+    $('dismissOnboardBtn').onclick = () => {
+      safeSet(localStorage, 'wp_onboard_done', '1');
+      $('onboardTip').hidden = true;
+    };
+  }
+
+  // 2. RPS Persistent Leaderboard
+  function renderRpsScores() {
+    const bar = $('rpsScoresBar'); if (!bar) return;
+    const entries = Object.entries(rpsScores || {}).sort((a, b) => b[1] - a[1]).slice(0, 5);
+    bar.hidden = !entries.length;
+    bar.replaceChildren();
+    for (const [name, wins] of entries) {
+      const p = document.createElement('span');
+      p.className = 'score-pill';
+      p.textContent = `🏆 ${name}: ${wins}`;
+      bar.append(p);
+    }
+  }
+
+  // 3. Movie Trivia Blitz (10s countdown, online multiplayer + offline fallback!)
+  const LOCAL_TRIVIA = [
+    { cat: 'Awards', q: 'Which film was the first non-English movie to win Best Picture?', opts: ['Roma', 'Parasite', 'Crouching Tiger', 'Life Is Beautiful'], ans: 1 },
+    { cat: 'Sci-Fi', q: 'In The Matrix, what color pill shows Neo the real world?', opts: ['Blue', 'Red', 'Green', 'Gold'], ans: 1 },
+    { cat: 'Music', q: 'Who composed the scores for Interstellar and Inception?', opts: ['John Williams', 'Hans Zimmer', 'Howard Shore', 'Ennio Morricone'], ans: 1 },
+    { cat: 'Animation', q: 'Which Pixar movie lifts a house with thousands of balloons?', opts: ['Inside Out', 'Up', 'Soul', 'Brave'], ans: 1 },
+    { cat: 'Sci-Fi', q: 'What speed must the DeLorean reach in Back to the Future?', opts: ['65 mph', '77 mph', '88 mph', '99 mph'], ans: 2 }
+  ];
+
+  function renderTriviaScores() {
+    const bar = $('triviaScoresBar'); if (!bar) return;
+    const entries = Object.entries(triviaScores || {})
+      .map(([n, v]) => [n, typeof v === 'object' ? (v.points || 0) : Number(v) || 0])
+      .sort((a, b) => b[1] - a[1]).slice(0, 5);
+    bar.hidden = !entries.length;
+    bar.replaceChildren();
+    for (const [name, pts] of entries) {
+      const p = document.createElement('span');
+      p.className = 'score-pill';
+      p.textContent = `🎯 ${name}: ${pts}`;
+      bar.append(p);
+    }
+  }
+
+  function resolveLocalTrivia() {
+    if (!activeTrivia || !activeTrivia.isLocal || activeTrivia.status !== 'answering') return;
+    clearInterval(triviaTickTimer); triviaTickTimer = null;
+    clearTimeout(localTriviaTimer); localTriviaTimer = null;
+    const won = myTriviaIdx === activeTrivia.ans;
+    const key = myName || 'You';
+    const rec = triviaScores[key] || { points: 0, streak: 0 };
+    if (won) { rec.streak = (rec.streak || 0) + 1; rec.points = (rec.points || 0) + 100; }
+    else rec.streak = 0;
+    triviaScores[key] = rec;
+    applyTriviaState({
+      ...activeTrivia,
+      status: 'result',
+      headline: won ? `${key} nailed it! (+100)` : `Answer: ${activeTrivia.opts[activeTrivia.ans]}`
+    }, true);
+    renderTriviaScores();
+  }
+
+  function applyTriviaState(tr, isResult = false) {
+    if (!tr) return;
+    if (tr.id !== lastTriviaId) { lastTriviaId = tr.id; myTriviaIdx = -1; }
+    activeTrivia = tr;
+    if (tr.status === 'answering') {
+      $('triviaIdleWrap').hidden = true;
+      $('triviaResultWrap').hidden = true;
+      $('triviaPlayWrap').hidden = false;
+      $('triviaCat').textContent = `${tr.cat || 'Cinema'} · ${tr.startedBy || 'Room'} started Trivia!`;
+      $('triviaQuestion').textContent = tr.q;
+      const box = $('triviaOpts'); box.replaceChildren();
+      (tr.opts || []).forEach((label, idx) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = idx === myTriviaIdx ? 'trivia-opt-btn picked' : 'trivia-opt-btn';
+        b.textContent = label;
+        b.onclick = () => {
+          myTriviaIdx = idx;
+          box.querySelectorAll('button').forEach((el, i) => el.classList.toggle('picked', i === idx));
+          if (tr.isLocal) resolveLocalTrivia();
+          else send({ t: 'trivia-answer', idx });
+        };
+        box.append(b);
+      });
+      const chips = $('triviaPickedChips'); chips.replaceChildren();
+      for (const n of (tr.answeredNames || [])) {
+        const c = document.createElement('span'); c.className = 'rps-chip done'; c.textContent = `${n} ✓`; chips.append(c);
+      }
+      clearInterval(triviaTickTimer);
+      const total = Math.max(1000, (tr.endsAt || Date.now() + 10000) - (tr.startedAt || Date.now()));
+      const tick = () => {
+        if (!activeTrivia || activeTrivia.id !== tr.id || activeTrivia.status !== 'answering') {
+          clearInterval(triviaTickTimer); triviaTickTimer = null; return;
+        }
+        const leftMs = Math.max(0, tr.endsAt - Date.now());
+        const sec = Math.ceil(leftMs / 1000);
+        const pill = $('triviaTimerPill'); pill.hidden = false; pill.textContent = `${sec}s`; pill.classList.toggle('urgent', sec <= 3);
+        const fill = $('triviaProgressFill'); fill.style.width = `${Math.max(0, (leftMs / total) * 100)}%`; fill.classList.toggle('urgent', sec <= 3);
+        if ($('triviaToastBanner') && !$('triviaToastBanner').hidden) {
+          $('triviaBannerText').textContent = `Movie Trivia (${tr.cat || 'Quiz'}) — ${sec}s left!`;
+        }
+        if (leftMs <= 0) { clearInterval(triviaTickTimer); triviaTickTimer = null; if (tr.isLocal) resolveLocalTrivia(); }
+      };
+      tick();
+      triviaTickTimer = setInterval(tick, 140);
+      if (activeTab !== 'play') $('triviaToastBanner').hidden = false;
+    } else if (tr.status === 'result' || isResult) {
+      clearInterval(triviaTickTimer); triviaTickTimer = null;
+      $('triviaTimerPill').hidden = true;
+      $('triviaToastBanner').hidden = true;
+      $('triviaIdleWrap').hidden = true;
+      $('triviaPlayWrap').hidden = false;
+      $('triviaResultWrap').hidden = false;
+      $('triviaHeadline').textContent = tr.headline || 'Round complete!';
+      const box = $('triviaOpts');
+      box.querySelectorAll('button').forEach((b, i) => {
+        b.disabled = true;
+        if (i === tr.ans) b.classList.add('correct');
+        else if (i === myTriviaIdx) b.classList.add('wrong');
+      });
+      if ((tr.winners || []).includes(myName) || (tr.isLocal && myTriviaIdx === tr.ans)) {
+        spawnConfetti(); playSynthSfx('cheer');
+      }
+    }
+  }
+
+  function startTriviaRound() {
+    switchTab('play');
+    if (ws && ws.readyState === 1 && peers.length >= 2) {
+      send({ t: 'trivia-start' });
+    } else {
+      const q = LOCAL_TRIVIA[Math.floor(Math.random() * LOCAL_TRIVIA.length)];
+      const now = Date.now();
+      clearTimeout(localTriviaTimer);
+      applyTriviaState({ ...q, id: `loc-tr-${now}`, status: 'answering', startedBy: myName || 'You', startedAt: now, endsAt: now + 10000, answeredNames: [], isLocal: true }, false);
+      localTriviaTimer = setTimeout(resolveLocalTrivia, 10050);
+    }
+  }
+  if ($('triviaStartBtn')) $('triviaStartBtn').onclick = startTriviaRound;
+  if ($('triviaAgainBtn')) $('triviaAgainBtn').onclick = startTriviaRound;
+  if ($('triviaBannerPlayBtn')) $('triviaBannerPlayBtn').onclick = () => { $('triviaToastBanner').hidden = true; switchTab('play'); };
+
+  // 4. Spin the Movie Wheel (animated Canvas roulette synced across peers!)
+  const WHEEL_COLORS = ['#f5c451', '#2dd4a0', '#38bdf8', '#fb7185', '#f59e0b', '#a3e635', '#f472b6', '#60a5fa'];
+  function parseWheelOptions() {
+    const raw = ($('wheelOptsInput')?.value || '').trim();
+    const list = raw ? raw.split(',').map(s => s.trim()).filter(Boolean).slice(0, 12) : [];
+    return list.length >= 2 ? list : ['Dune', 'Parasite', 'Up', 'Interstellar'];
+  }
+  function drawWheel(opts, angleRad = 0) {
+    const canvas = $('wheelCanvas'); if (!canvas) return;
+    const g = canvas.getContext('2d');
+    const w = canvas.width, h = canvas.height, cx = w / 2, cy = h / 2, r = w / 2 - 4;
+    g.clearRect(0, 0, w, h);
+    const slice = (Math.PI * 2) / opts.length;
+    for (let i = 0; i < opts.length; i++) {
+      const a0 = angleRad + i * slice;
+      const a1 = a0 + slice;
+      g.beginPath(); g.moveTo(cx, cy); g.arc(cx, cy, r, a0, a1); g.closePath();
+      g.fillStyle = WHEEL_COLORS[i % WHEEL_COLORS.length];
+      g.fill();
+      g.strokeStyle = '#0b0d12'; g.lineWidth = 2; g.stroke();
+      g.save();
+      g.translate(cx, cy); g.rotate(a0 + slice / 2);
+      g.fillStyle = '#0e1118'; g.font = '700 11px system-ui, sans-serif'; g.textAlign = 'right';
+      const label = opts[i].length > 13 ? opts[i].slice(0, 12) + '…' : opts[i];
+      g.fillText(label, r - 10, 4);
+      g.restore();
+    }
+    g.beginPath(); g.arc(cx, cy, 14, 0, Math.PI * 2); g.fillStyle = '#12151c'; g.fill();
+    g.strokeStyle = '#f5c451'; g.lineWidth = 2; g.stroke();
+  }
+  function runWheelSpin(spin) {
+    if (!spin?.options?.length) return;
+    const opts = spin.options;
+    const slice = (Math.PI * 2) / opts.length;
+    // Top pointer sits at -Math.PI/2. Rotate so center of winIdx lands at -Math.PI/2.
+    const targetMod = (-Math.PI / 2) - (spin.winIdx + 0.5) * slice;
+    const startAngle = wheelAngle;
+    const deltaBase = ((targetMod - startAngle) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2);
+    const totalDelta = (spin.extraTurns || 5) * Math.PI * 2 + deltaBase;
+    const startAt = performance.now();
+    const dur = 3200;
+    wheelSpinning = true;
+    $('wheelWinnerText').hidden = true;
+    const step = now => {
+      const p = Math.min(1, (now - startAt) / dur);
+      const eased = 1 - Math.pow(1 - p, 3);
+      wheelAngle = startAngle + totalDelta * eased;
+      drawWheel(opts, wheelAngle);
+      if (p < 1) requestAnimationFrame(step);
+      else {
+        wheelSpinning = false;
+        lastWheelWinner = spin.winner;
+        $('wheelWinnerText').hidden = false;
+        $('wheelWinnerText').textContent = `🎬 Winner: ${spin.winner}`;
+        spawnConfetti(); playSynthSfx('cheer');
+        toast(`Movie Wheel landed on "${spin.winner}"!`);
+      }
+    };
+    requestAnimationFrame(step);
+  }
+  drawWheel(parseWheelOptions(), 0);
+  if ($('wheelOptsInput')) $('wheelOptsInput').oninput = () => { if (!wheelSpinning) drawWheel(parseWheelOptions(), wheelAngle); };
+  if ($('wheelFromWlBtn')) {
+    $('wheelFromWlBtn').onclick = () => {
+      const titles = watchlist.filter(w => !w.watched).map(w => w.title).slice(0, 12);
+      if (titles.length < 2) return toast('Add at least 2 unwatched movies to your Watchlist first.');
+      $('wheelOptsInput').value = titles.join(', ');
+      drawWheel(titles, wheelAngle);
+      toast(`Loaded ${titles.length} movies onto the wheel!`);
+    };
+  }
+  if ($('wheelSpinBtn')) {
+    $('wheelSpinBtn').onclick = () => {
+      if (wheelSpinning) return;
+      const opts = parseWheelOptions();
+      if (ws && ws.readyState === 1) send({ t: 'wheel-spin', options: opts });
+      else {
+        const winIdx = Math.floor(Math.random() * opts.length);
+        runWheelSpin({ options: opts, winIdx, winner: opts[winIdx], extraTurns: 5 });
+      }
+    };
+  }
+
+  // 5. Rate Tonight's Movie & Persistent Movie Diary
+  document.querySelectorAll('#movieRateStars button').forEach(btn => {
+    btn.onclick = () => {
+      movieRateStars = Number(btn.dataset.mstar) || 5;
+      document.querySelectorAll('#movieRateStars button').forEach(b => b.classList.toggle('lit', Number(b.dataset.mstar) <= movieRateStars));
+    };
+  });
+  function renderRatingsBadge() {
+    const badge = $('rateAvgBadge'); if (!badge) return;
+    if (!ratings.length) { badge.textContent = '—'; return; }
+    const avg = (ratings.reduce((s, r) => s + (r.stars || 0), 0) / ratings.length).toFixed(1);
+    badge.textContent = `${avg}★ (${ratings.length})`;
+  }
+  function renderDiary() {
+    const box = $('diaryList'); const cnt = $('diaryCount');
+    if (!box || !cnt) return;
+    cnt.textContent = String(diary.length);
+    box.replaceChildren();
+    if (!diary.length) {
+      const p = document.createElement('p'); p.className = 'empty-mini'; p.textContent = 'Rate a movie in the Play tab to log your movie nights.';
+      box.append(p); return;
+    }
+    for (const d of diary.slice(0, 15)) {
+      const row = document.createElement('div'); row.className = 'media-item';
+      const meta = document.createElement('div'); meta.className = 'media-meta';
+      const head = document.createElement('div'); head.className = 'diary-meta';
+      const t = document.createElement('span'); t.className = 'media-title'; t.textContent = d.title;
+      const st = document.createElement('span'); st.className = 'diary-stars'; st.textContent = `${d.avgRating}★`;
+      head.append(t, st);
+      const sub = document.createElement('div'); sub.className = 'media-sub';
+      sub.textContent = d.lastNote || `${d.votes} rating${d.votes === 1 ? '' : 's'} · ${new Date(d.at || Date.now()).toLocaleDateString()}`;
+      meta.append(head, sub);
+      row.append(meta);
+      box.append(row);
+    }
+  }
+  if ($('movieRateSendBtn')) {
+    $('movieRateSendBtn').onclick = () => {
+      const movieTitle = $('fileInfo')?.textContent && $('fileInfo').textContent !== 'No video selected'
+        ? $('fileInfo').textContent
+        : (roomDisplayName || 'Movie Night');
+      const note = $('movieRateNote').value.trim();
+      $('movieRateNote').value = '';
+      if (ws && ws.readyState === 1) send({ t: 'rate-submit', stars: movieRateStars, movieTitle, note });
+      else {
+        ratings.push({ movieTitle, by: myName || 'You', stars: movieRateStars, note, at: Date.now() });
+        diary.unshift({ title: movieTitle, avgRating: movieRateStars, votes: 1, lastNote: note, at: Date.now() });
+        renderRatingsBadge(); renderDiary();
+      }
+      toast(`Rated ${'★'.repeat(movieRateStars)}!`);
+    };
+  }
+  renderDiary(); renderRatingsBadge();
+
+  // 6. Sleep Timer (Auto-Pause after 15m / 30m)
+  function updateSleepTimer(mins) {
+    clearInterval(sleepInterval); sleepInterval = null;
+    if (!mins || mins <= 0) {
+      sleepEndsAt = 0;
+      if ($('sleepBadge')) $('sleepBadge').textContent = 'Off';
+      return toast('Sleep timer turned off.');
+    }
+    sleepEndsAt = Date.now() + mins * 60000;
+    const tick = () => {
+      const left = Math.max(0, sleepEndsAt - Date.now());
+      if (left <= 0) {
+        clearInterval(sleepInterval); sleepInterval = null;
+        if ($('sleepBadge')) $('sleepBadge').textContent = 'Off';
+        player?.pause?.();
+        toast('Sleep timer finished — paused playback. Goodnight!');
+      } else if ($('sleepBadge')) {
+        $('sleepBadge').textContent = fmtTime(left / 1000);
+      }
+    };
+    tick();
+    sleepInterval = setInterval(tick, 1000);
+    toast(`Sleep timer set for ${mins} minutes.`);
+  }
+  document.querySelectorAll('[data-sleep]').forEach(b => { b.onclick = () => updateSleepTimer(Number(b.dataset.sleep)); });
+
+  // 7. Auto-Play Next 10s Countdown Overlay helper (hooked cleanly on video end)
+  function triggerUpNextCountdown() {
+    if (!queue.length) return;
+    clearInterval(upNextTimer);
+    upNextEndsAt = Date.now() + 10000;
+    $('upNextTitle').textContent = queue[0].title || 'Next video';
+    $('upNextOverlay').hidden = false;
+    const tick = () => {
+      const left = Math.ceil((upNextEndsAt - Date.now()) / 1000);
+      if (left <= 0) {
+        clearInterval(upNextTimer); $('upNextOverlay').hidden = true;
+        if (isHost) send({ t: 'queue-next' });
+      } else $('upNextCount').textContent = `Playing in ${left}s…`;
+    };
+    tick(); upNextTimer = setInterval(tick, 250);
+  }
+  if ($('upNextPlayNowBtn')) $('upNextPlayNowBtn').onclick = () => { clearInterval(upNextTimer); $('upNextOverlay').hidden = true; send({ t: 'queue-next' }); };
+  if ($('upNextCancelBtn')) $('upNextCancelBtn').onclick = () => { clearInterval(upNextTimer); $('upNextOverlay').hidden = true; toast('Auto-play cancelled'); };
+
+  // 8. Scene Chapters (Prev / Next Moment via buttons or [ / ])
+  function jumpChapter(dir) {
+    if (!bookmarks.length) return toast('Save a moment first (press B).');
+    const cur = currentVideoTime();
+    const sorted = [...bookmarks].sort((a, b) => a.time - b.time);
+    const target = dir > 0
+      ? (sorted.find(b => b.time > cur + 1.5) || sorted[0])
+      : ([...sorted].reverse().find(b => b.time < cur - 1.5) || sorted[sorted.length - 1]);
+    if (target) jumpToTimestamp(target.time);
+  }
+  if ($('chapterPrevBtn')) $('chapterPrevBtn').onclick = () => jumpChapter(-1);
+  if ($('chapterNextBtn')) $('chapterNextBtn').onclick = () => jumpChapter(1);
+
+  // 9. Picture Zoom, Mirror Flip & A-B Scene Loop
+  if ($('picZoom')) $('picZoom').oninput = applyPictureFilters;
+  if ($('picMirrorBtn')) {
+    $('picMirrorBtn').onclick = () => {
+      picMirror = !picMirror;
+      $('picMirrorBtn').classList.toggle('active', picMirror);
+      $('picMirrorBtn').setAttribute('aria-pressed', String(picMirror));
+      applyPictureFilters();
+    };
+  }
+  if ($('subFont')) $('subFont').onchange = applySubtitleStyle;
+  if ($('subOffsetY')) $('subOffsetY').onchange = applySubtitleStyle;
+  if ($('loopABtn')) $('loopABtn').onclick = () => { loopA = currentVideoTime(); $('loopABtn').textContent = `A: ${fmtTime(loopA)}`; $('loopClearBtn').hidden = false; toast(`Loop start set at ${fmtTime(loopA)}`); };
+  if ($('loopBBtn')) $('loopBBtn').onclick = () => { loopB = currentVideoTime(); $('loopBBtn').textContent = `B: ${fmtTime(loopB)}`; $('loopClearBtn').hidden = false; toast(`Loop end set at ${fmtTime(loopB)}`); };
+  if ($('loopClearBtn')) $('loopClearBtn').onclick = () => { loopA = null; loopB = null; $('loopABtn').textContent = 'Loop A'; $('loopBBtn').textContent = 'Loop B'; $('loopClearBtn').hidden = true; toast('Scene loop off'); };
+  setInterval(() => {
+    if (loopA !== null && loopB !== null && loopB > loopA + 1 && player && !player.paused) {
+      if ((player.currentTime || 0) >= loopB) player.currentTime = loopA;
+    }
+  }, 350);
+
+  // 10. Synthesized Theater Ambient Soundscapes (Rain / Fireplace / Vinyl — zero external assets!)
+  function stopAmbient() {
+    if (!ambientNodes) return;
+    try { ambientNodes.src?.stop?.(); } catch {}
+    try { ambientNodes.gain?.disconnect?.(); } catch {}
+    ambientNodes = null;
+  }
+  function updateAmbient(type) {
+    ambientType = type;
+    stopAmbient();
+    if (type === 'off') return;
+    try {
+      const ctx = ensureAudioCtx(); if (!ctx) return;
+      const len = ctx.sampleRate * 2;
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      let lastOut = 0;
+      for (let i = 0; i < len; i++) {
+        const white = Math.random() * 2 - 1;
+        if (type === 'rain') { data[i] = (lastOut + 0.04 * white) / 1.04; lastOut = data[i]; data[i] *= 2.8; }
+        else if (type === 'fire') { data[i] = (Math.random() > 0.996 ? white * 2.2 : white * 0.08) + lastOut * 0.3; lastOut = data[i] * 0.5; }
+        else { data[i] = (Math.random() > 0.998 ? white * 1.4 : white * 0.04); }
+      }
+      const src = ctx.createBufferSource(); src.buffer = buf; src.loop = true;
+      const filt = ctx.createBiquadFilter();
+      filt.type = type === 'rain' ? 'bandpass' : 'lowpass';
+      filt.frequency.value = type === 'rain' ? 950 : type === 'fire' ? 620 : 1800;
+      const gain = ctx.createGain();
+      gain.gain.value = (Number($('ambientVol')?.value) || 0.25) * 0.35;
+      src.connect(filt); filt.connect(gain); gain.connect(ctx.destination);
+      src.start();
+      ambientNodes = { src, gain, filt };
+    } catch {}
+  }
+  if ($('ambientSelect')) $('ambientSelect').onchange = () => { updateAmbient($('ambientSelect').value); toast(`Ambient: ${$('ambientSelect').selectedOptions[0].textContent}`); };
+  if ($('ambientVol')) $('ambientVol').oninput = () => {
+    const v = Number($('ambientVol').value) || 0;
+    if ($('ambientVolVal')) $('ambientVolVal').textContent = `${Math.round(v * 100)}%`;
+    if (ambientNodes?.gain) ambientNodes.gain.gain.value = v * 0.35;
+  };
+
+  // 11. Mood / Vibe Pulse pills
+  document.querySelectorAll('#myVibeChips .chip-btn').forEach(btn => {
+    btn.onclick = () => {
+      myVibe = btn.dataset.vibe || 'none';
+      document.querySelectorAll('#myVibeChips .chip-btn').forEach(b => b.classList.toggle('active', b === btn));
+      send({ t: 'profile', vibe: myVibe });
+      if (myVibe !== 'none') toast(`Mood: ${VIBE_LABELS[myVibe] || myVibe}`);
+    };
+  });
+
+  // 12. Export Room Summary (.md)
+  if ($('menuExportBtn')) {
+    $('menuExportBtn').onclick = () => {
+      closeAllPopovers();
+      const lines = [
+        `# Watch Party — ${roomSettings.title || roomDisplayName || 'Movie Night'}`,
+        `Date: ${new Date().toLocaleString()}`,
+        `Night #${roomStats.nights || 1} · Peak Friends: ${Math.max(peers.length, roomStats.peakPeers || 1)} · Messages: ${roomStats.messagesSent || 0}`,
+        '',
+        '## Scene Moments',
+        ...(bookmarks.length ? bookmarks.map(b => `- **${fmtTime(b.time)}** — ${b.note} (${b.by})`) : ['- None yet']),
+        '',
+        '## Ratings & Movie Diary',
+        ...(diary.length ? diary.map(d => `- **${d.title}** — ${d.avgRating}★ (${d.votes} votes)${d.lastNote ? ` · ${d.lastNote}` : ''}`) : ['- None yet']),
+        '',
+        '## Shared Watchlist',
+        ...(watchlist.length ? watchlist.map(w => `- [${w.watched ? 'x' : ' '}] ${w.title}`) : ['- Empty'])
+      ];
+      const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+      const a = document.createElement('a');
+      a.download = `watchparty-summary-${Date.now()}.md`;
+      a.href = URL.createObjectURL(blob);
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+      toast('Exported room summary (.md)!');
+    };
+  }
+
+  // 13. Privacy & Safety Center modal
+  const openPrivacy = () => { closeAllPopovers(); if ($('privacyModal')) $('privacyModal').hidden = false; };
+  if ($('lobbyPrivacyBtn')) $('lobbyPrivacyBtn').onclick = openPrivacy;
+  if ($('menuPrivacyBtn')) $('menuPrivacyBtn').onclick = openPrivacy;
+  if ($('closePrivacyBtn')) $('closePrivacyBtn').onclick = () => { $('privacyModal').hidden = true; };
+  if ($('privacyReportBtn')) $('privacyReportBtn').onclick = () => {
+    $('privacyModal').hidden = true;
+    $('fbCategory').value = 'safety';
+    $('feedbackModal').hidden = false;
+  };
+
+  // Extra keyboard shortcuts ([ / ] chapters)
+  document.addEventListener('keydown', e => {
+    if ($('room').hidden) return;
+    const tag = document.activeElement?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === '[') jumpChapter(-1);
+    else if (e.key === ']') jumpChapter(1);
+  });
+
+  // Expose helper safely for testing / auto-play
+  window.__wpUpNext = triggerUpNextCountdown;
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {

@@ -1,12 +1,17 @@
-
 name: Build APK
 
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     paths:
       - "android/**"
+      - "web/**"
+      - "extension/sync.js"
       - ".github/workflows/apk.yml"
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -31,9 +36,30 @@ jobs:
         working-directory: android
         run: gradle assembleDebug
 
-      - name: Upload APK
+      - name: Prepare versioned APK file
+        run: |
+          VER=$(grep -o 'versionName = "[^"]*"' android/app/build.gradle.kts | cut -d'"' -f2)
+          echo "APK_VER=$VER" >> "$GITHUB_ENV"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "watch-party-v${VER}.apk"
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: watch-party-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            watch-party-v*.apk
 
+      - name: Publish latest GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${APK_VER}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "watch-party-v${APK_VER}.apk" --clobber
+          else
+            gh release create "$TAG" "watch-party-v${APK_VER}.apk" \
+              --title "Watch Party ${TAG}" \
+              --notes "Automated Android APK build for Watch Party ${TAG}. Download \`watch-party-v${APK_VER}.apk\` below or from the workflow Artifacts." \
+              --latest
+          fi

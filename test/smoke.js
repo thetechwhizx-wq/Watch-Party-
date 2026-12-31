@@ -192,16 +192,16 @@ async function testServer() {
       child.on('exit', code => { clearTimeout(timer); reject(new Error(`Server exited early (${code}): ${stderrBuf}`)); });
     });
 
-    // HTTP & static routes (v3.0 assets included)
+    // HTTP & static routes (v4.0 assets included)
     const health = await httpGet(port, '/health');
     assert.strictEqual(health.status, 200);
-    assert.strictEqual(JSON.parse(health.body).version, '3.0.0');
+    assert.strictEqual(JSON.parse(health.body).version, '4.0.0');
 
     const iceRes = await httpGet(port, '/api/ice');
     assert.strictEqual(iceRes.status, 200);
     assert.ok(Array.isArray(JSON.parse(iceRes.body).iceServers));
 
-    for (const p of ['/', '/feedback', '/styles.css', '/app.js', '/qr.js', '/demo.js', '/lobby-bg.jpg', '/sync.js', '/manifest.json', '/sw.js', '/icon.svg']) {
+    for (const p of ['/', '/feedback', '/privacy', '/styles.css', '/app.js', '/qr.js', '/demo.js', '/lobby-bg.jpg', '/sync.js', '/manifest.json', '/sw.js', '/icon.svg']) {
       const r = await httpGet(port, p);
       assert.strictEqual(r.status, 200, `Expected 200 for ${p}`);
       assert.strictEqual(r.headers['x-content-type-options'], 'nosniff');

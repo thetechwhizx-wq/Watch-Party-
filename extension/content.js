@@ -185,6 +185,14 @@
       } else if (m.t === 'rps-result' && m.rps?.headline) {
         setOverlay(m.rps.headline, '#2dd4a0');
         setTimeout(() => { if (!stopped) renderExtStatus(); }, 4500);
+      } else if (m.t === 'trivia' && m.trivia?.status === 'answering') {
+        setOverlay('Trivia Blitz — 10s!', '#f5c451');
+      } else if (m.t === 'trivia-result' && m.trivia?.headline) {
+        setOverlay(m.trivia.headline, '#2dd4a0');
+        setTimeout(() => { if (!stopped) renderExtStatus(); }, 4500);
+      } else if (m.t === 'wheel-result' && m.wheel?.winner) {
+        setOverlay(`Wheel picked: ${m.wheel.winner}`, '#2dd4a0');
+        setTimeout(() => { if (!stopped) renderExtStatus(); }, 5000);
       } else if (m.t === 'wp-error') {
         setOverlay(m.message || 'Error', '#f87171');
       } else {

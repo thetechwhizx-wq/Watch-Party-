@@ -20,6 +20,7 @@ import android.os.Message
 import android.text.InputType
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
@@ -29,6 +30,7 @@ import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import okhttp3.*
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -111,6 +113,14 @@ class MainActivity : Activity() {
     private var rpsStatusView: TextView? = null
     private var rpsRoundId = ""
     private var localRpsChoice = ""
+    private var myVibe = "none"
+    private var triviaDialog: AlertDialog? = null
+    private var triviaTimer: CountDownTimer? = null
+    private var triviaRoundId = ""
+    private var localTriviaChoice = -1
+    private var wheelOptionsCsv = "Dune, Parasite, Up, Interstellar"
+    private var sleepTimer: CountDownTimer? = null
+    private var sleepMinutesLeft = 0
     private var fullView: View? = null
     private var fullCallback: WebChromeClient.CustomViewCallback? = null
 
@@ -669,17 +679,33 @@ class MainActivity : Activity() {
         actions.add { askRoom() }
 
         items.add("Play Stone · Paper · Scissors (10s)")
-        actions.add { startRpsFromNative() }
+        actions.add { hapticTap(); startRpsFromNative() }
+
+        items.add("Movie Trivia Blitz (10s quiz)")
+        actions.add { hapticTap(); startTriviaFromNative() }
+
+        items.add("Spin the Movie Wheel")
+        actions.add { hapticTap(); showWheelDialog() }
+
+        items.add("Rate tonight's movie (1–5 ★)")
+        actions.add { showRateDialog() }
+
+        items.add("Set movie mood (now: ${myVibe.replaceFirstChar { it.uppercase() }})")
+        actions.add { showVibeDialog() }
+
+        items.add(if (sleepMinutesLeft > 0) "Sleep timer (${sleepMinutesLeft}m left)" else "Sleep timer (auto-pause)")
+        actions.add { showSleepTimerDialog() }
 
         items.add(if (handRaised) "Lower hand" else "Raise hand ✋")
         actions.add {
+            hapticTap()
             handRaised = !handRaised
             if (connected) send(JSONObject().put("t", "hand-raise").put("raised", handRaised).toString())
             toast(if (handRaised) "Hand raised ✋" else "Hand lowered")
         }
 
         items.add("Force resync video now")
-        actions.add { forceResync() }
+        actions.add { hapticTap(); forceResync() }
 
         items.add("Share invite link")
         actions.add {
@@ -696,6 +722,9 @@ class MainActivity : Activity() {
                 startActivity(Intent.createChooser(shareIntent, "Share Watch Party invite"))
             }
         }
+
+        items.add("Share chat summary")
+        actions.add { shareSummary() }
 
         items.add("Save current page as Favorite")
         actions.add {
@@ -728,17 +757,14 @@ class MainActivity : Activity() {
             }
         }
 
-        items.add("Watch 90s Demo Reel")
+        items.add("Open Full Web App (Audio Studio, Recap & Diary)")
         actions.add {
             val url = if (room.isNotEmpty()) "${server.removeSuffix("/")}/?room=${Uri.encode(room)}" else server.removeSuffix("/")
             open(url)
         }
 
-        items.add("Open Full Web App (Audio Studio, Recap & Games)")
-        actions.add {
-            val url = if (room.isNotEmpty()) "${server.removeSuffix("/")}/?room=${Uri.encode(room)}" else server.removeSuffix("/")
-            open(url)
-        }
+        items.add("Privacy & Safety")
+        actions.add { showPrivacyDialog() }
 
         items.add("Feedback Insights")
         actions.add { open("${server.removeSuffix("/")}/feedback") }
@@ -854,6 +880,7 @@ class MainActivity : Activity() {
         val streamUrl = TextUtils.htmlEncode("$baseWeb${sep}mode=stream")
         val linkUrl = TextUtils.htmlEncode("$baseWeb${sep}mode=link")
         val feedbackUrl = TextUtils.htmlEncode("${server.removeSuffix("/")}/feedback")
+        val privacyUrl = TextUtils.htmlEncode("${server.removeSuffix("/")}/privacy")
         val siteTarget = if (favoriteUrl.startsWith("http")) favoriteUrl else "https://www.google.com/search?q=cinejoy"
         val siteSub = if (favoriteUrl.startsWith("http")) {
             runCatching { Uri.parse(favoriteUrl).host ?: "Saved site" }.getOrDefault("Saved site")
@@ -889,7 +916,7 @@ class MainActivity : Activity() {
               .tip b{color:#f5c451}
             </style></head><body>
               <div class="head">
-                <div class="brand"><span class="mark">▶</span>Watch Party<span class="ver">3.0</span></div>
+                <div class="brand"><span class="mark">▶</span>Watch Party<span class="ver">4.0</span></div>
                 <span class="pill">$roomLabel</span>
               </div>
               <div class="hero">
@@ -915,14 +942,14 @@ class MainActivity : Activity() {
                 </a>
                 <a class="card" href="${TextUtils.htmlEncode(baseWeb)}">
                   <div class="ico">✨</div>
-                  <div class="txt"><strong>Demo &amp; Full App</strong><span>Recap, Bingo &amp; Audio EQ</span></div>
+                  <div class="txt"><strong>Full Web App</strong><span>Trivia, Wheel, Diary &amp; EQ</span></div>
                 </a>
               </div>
               <div class="quick">
-                <a class="qbtn" href="${TextUtils.htmlEncode(baseWeb)}">🎙 Voice Studio</a>
                 <a class="qbtn" href="$feedbackUrl">★ Send Feedback</a>
+                <a class="qbtn" href="$privacyUrl">🔒 Privacy &amp; Safety</a>
               </div>
-              <p class="tip">Tap <b>Room</b> below to enter your Room Name &amp; Password.<br>Tap the status bar → <b>Menu</b> for <b>Stone · Paper · Scissors (10s)</b>, <b>Raise Hand</b>, &amp; <b>Wi-Fi LAN share</b>.</p>
+              <p class="tip">Tap <b>Room</b> below for your Room Name &amp; Password.<br>Tap the status bar → <b>Menu</b> for <b>Stone·Paper·Scissors</b>, <b>Trivia Blitz</b>, <b>Movie Wheel</b>, <b>Rate Movie</b>, &amp; <b>Sleep Timer</b>.</p>
             </body></html>
         """.trimIndent()
         web.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
@@ -1082,7 +1109,7 @@ class MainActivity : Activity() {
         }
 
         val input = EditText(this).apply {
-            hint = "Message or /roll /flip /shrug /rps"
+            hint = "Message or /rps /trivia /wheel /rate /roll"
             setSingleLine()
         }
         val sendBtn = styledButton("Send", accent, accentInk) {
@@ -1093,6 +1120,22 @@ class MainActivity : Activity() {
                 txt.equals("/rps", ignoreCase = true) -> {
                     chatDialog?.dismiss()
                     startRpsFromNative()
+                }
+                txt.equals("/trivia", ignoreCase = true) -> {
+                    chatDialog?.dismiss()
+                    startTriviaFromNative()
+                }
+                txt.equals("/wheel", ignoreCase = true) -> {
+                    chatDialog?.dismiss()
+                    showWheelDialog()
+                }
+                txt.equals("/rate", ignoreCase = true) -> {
+                    chatDialog?.dismiss()
+                    showRateDialog()
+                }
+                txt.equals("/sleep", ignoreCase = true) -> {
+                    chatDialog?.dismiss()
+                    showSleepTimerDialog()
                 }
                 txt.equals("/hand", ignoreCase = true) -> {
                     handRaised = !handRaised
@@ -1305,6 +1348,44 @@ class MainActivity : Activity() {
                 m.optJSONObject("rps")?.let { rps ->
                     showRpsResultDialog(rps)
                 }
+            }
+
+            "trivia" -> {
+                m.optJSONObject("trivia")?.let { tr ->
+                    if (tr.optString("status") == "answering") showTriviaDialog(tr)
+                }
+            }
+
+            "trivia-result" -> {
+                m.optJSONObject("trivia")?.let { tr -> showTriviaResultDialog(tr) }
+            }
+
+            "wheel-result" -> {
+                m.optJSONObject("wheel")?.let { wh ->
+                    val win = wh.optString("winner", "Movie")
+                    val by = wh.optString("by", "Friend")
+                    hapticTap()
+                    appendChat("• Movie Wheel ($by): Winner is \"$win\"!")
+                    AlertDialog.Builder(this)
+                        .setTitle("Movie Wheel Winner")
+                        .setMessage("$by spun the wheel and it landed on:\n\n\"$win\"")
+                        .setPositiveButton("Spin Again") { _, _ -> showWheelDialog() }
+                        .setNegativeButton("Awesome", null)
+                        .show()
+                }
+            }
+
+            "ratings" -> {
+                m.optJSONObject("latest")?.let { r ->
+                    val stars = r.optInt("stars", 5)
+                    val title = r.optString("movieTitle", "Movie")
+                    val by = r.optString("by", "Friend")
+                    toast("$by rated \"$title\" ${"★".repeat(stars)}")
+                }
+            }
+
+            "chat-error" -> {
+                toast(m.optString("message", "Slow mode active — please wait."))
             }
 
             "video" -> {
@@ -1524,6 +1605,289 @@ class MainActivity : Activity() {
             .show()
     }
 
+    private fun hapticTap() {
+        runCatching { web.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY) }
+    }
+
+    private fun startTriviaFromNative() {
+        if (connected && peerCount >= 2) {
+            send(JSONObject().put("t", "trivia-start").toString())
+        } else {
+            val bank = listOf(
+                Triple("Awards", "First non-English Best Picture winner?", listOf("Roma", "Parasite", "Crouching Tiger", "Amélie") to 1),
+                Triple("Sci-Fi", "What color pill wakes Neo in The Matrix?", listOf("Blue", "Red", "Green", "Gold") to 1),
+                Triple("Music", "Who scored Interstellar & Inception?", listOf("John Williams", "Hans Zimmer", "Howard Shore", "Elfman") to 1),
+                Triple("Animation", "Pixar movie with a balloon-lifted house?", listOf("Inside Out", "Up", "Soul", "Brave") to 1)
+            )
+            val pick = bank[(Math.random() * bank.size).toInt()]
+            val opts = JSONArray()
+            pick.third.first.forEach { opts.put(it) }
+            val now = System.currentTimeMillis()
+            val fake = JSONObject()
+                .put("id", "loc-tr-$now")
+                .put("status", "answering")
+                .put("cat", pick.first)
+                .put("q", pick.second)
+                .put("opts", opts)
+                .put("ans", pick.third.second)
+                .put("endsAt", now + 10000L)
+                .put("isLocal", true)
+            showTriviaDialog(fake)
+        }
+    }
+
+    private fun showTriviaDialog(tr: JSONObject) {
+        val roundId = tr.optString("id")
+        if (roundId == triviaRoundId && triviaDialog?.isShowing == true) return
+        val isLocal = tr.optBoolean("isLocal", false)
+        val correctAns = tr.optInt("ans", -1)
+        val optsArr = tr.optJSONArray("opts") ?: JSONArray()
+        val opts = (0 until optsArr.length()).map { optsArr.optString(it) }
+
+        triviaRoundId = roundId
+        localTriviaChoice = -1
+        triviaTimer?.cancel()
+        triviaDialog?.dismiss()
+
+        val timerView = TextView(this).apply {
+            text = "10s left"
+            setTextColor(accent)
+            textSize = 18f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        val qView = TextView(this).apply {
+            text = tr.optString("q")
+            setTextColor(textMain)
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(4), 0, dp(8))
+        }
+
+        val resolveLocal = {
+            triviaTimer?.cancel()
+            val won = localTriviaChoice == correctAns
+            val rightLabel = opts.getOrElse(correctAns) { "" }
+            val headline = if (won) "$displayName nailed it! (+100)" else "Answer: $rightLabel"
+            showTriviaResultDialog(JSONObject().put("headline", headline).put("opts", optsArr).put("ans", correctAns))
+        }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            addView(timerView)
+            addView(qView)
+            opts.forEachIndexed { idx, label ->
+                val b = styledButton(label, surface2, textMain) {
+                    hapticTap()
+                    localTriviaChoice = idx
+                    if (isLocal) {
+                        resolveLocal()
+                    } else {
+                        send(JSONObject().put("t", "trivia-answer").put("idx", idx).toString())
+                        toast("Locked in: $label")
+                    }
+                }
+                addView(b, LinearLayout.LayoutParams(-1, dp(44)).apply { bottomMargin = dp(6) })
+            }
+        }
+
+        triviaDialog = AlertDialog.Builder(this)
+            .setTitle("Trivia Blitz · ${tr.optString("cat", "Cinema")}")
+            .setView(container)
+            .setNegativeButton("Close") { _, _ -> triviaTimer?.cancel() }
+            .show()
+
+        val remMs = (tr.optLong("endsAt", System.currentTimeMillis() + 10000L) - System.currentTimeMillis()).coerceIn(1000L, 10500L)
+        triviaTimer = object : CountDownTimer(remMs, 250L) {
+            override fun onTick(ms: Long) {
+                val sec = ((ms + 999L) / 1000L).toInt()
+                timerView.text = "${sec}s left"
+                timerView.setTextColor(if (sec <= 3) bad else accent)
+            }
+            override fun onFinish() {
+                timerView.text = "Time's up!"
+                if (isLocal) resolveLocal()
+            }
+        }.start()
+    }
+
+    private fun showTriviaResultDialog(tr: JSONObject) {
+        triviaTimer?.cancel()
+        triviaDialog?.dismiss()
+        triviaRoundId = ""
+        val headline = tr.optString("headline", "Round complete!")
+        appendChat("• Trivia: $headline")
+        triviaDialog = AlertDialog.Builder(this)
+            .setTitle("Trivia Result")
+            .setMessage(headline)
+            .setPositiveButton("Next Question") { _, _ -> startTriviaFromNative() }
+            .setNegativeButton("Done", null)
+            .show()
+    }
+
+    private fun showWheelDialog() {
+        val input = EditText(this).apply {
+            hint = "Movies separated by commas"
+            setText(wheelOptionsCsv)
+            setSingleLine()
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(10), dp(20), dp(4))
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Spin the Movie Wheel")
+            .setMessage("Enter 2–12 movie choices separated by commas:")
+            .setView(box)
+            .setPositiveButton("Spin!") { _, _ ->
+                wheelOptionsCsv = input.text.toString().trim().ifEmpty { wheelOptionsCsv }
+                val list = wheelOptionsCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }.take(12)
+                if (list.size < 2) return@setPositiveButton toast("Enter at least 2 movies")
+                hapticTap()
+                if (connected) {
+                    val arr = JSONArray()
+                    list.forEach { arr.put(it) }
+                    send(JSONObject().put("t", "wheel-spin").put("options", arr).toString())
+                } else {
+                    val winner = list[(Math.random() * list.size).toInt()]
+                    AlertDialog.Builder(this)
+                        .setTitle("Movie Wheel Winner")
+                        .setMessage("Tonight's pick:\n\n\"$winner\"")
+                        .setPositiveButton("Spin Again") { _, _ -> showWheelDialog() }
+                        .setNegativeButton("Nice!", null)
+                        .show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showRateDialog() {
+        var chosenStars = 5
+        val noteInput = EditText(this).apply {
+            hint = "Optional 1-line review…"
+            setSingleLine()
+        }
+        val starsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        val buttons = mutableListOf<Button>()
+        fun repaint() {
+            buttons.forEachIndexed { idx, b ->
+                b.setTextColor(if (idx < chosenStars) accent else textMuted)
+            }
+        }
+        for (i in 1..5) {
+            val b = styledButton("★", surface2, accent) {
+                chosenStars = i
+                hapticTap()
+                repaint()
+            }
+            buttons.add(b)
+            starsRow.addView(b, LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(4) })
+        }
+        repaint()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+            addView(starsRow)
+            addView(noteInput)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Rate Tonight's Movie")
+            .setView(box)
+            .setPositiveButton("Submit") { _, _ ->
+                val note = noteInput.text.toString().trim()
+                val title = web.title?.take(60)?.ifBlank { displayRoomLabel() } ?: displayRoomLabel().ifBlank { "Movie Night" }
+                if (connected) {
+                    send(
+                        JSONObject()
+                            .put("t", "rate-submit")
+                            .put("stars", chosenStars)
+                            .put("movieTitle", title)
+                            .put("note", note)
+                            .toString()
+                    )
+                }
+                toast("Rated ${"★".repeat(chosenStars)}!")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showVibeDialog() {
+        val keys = arrayOf("none", "cozy", "laughing", "scared", "mindblown", "sleepy", "hyped")
+        val labels = arrayOf("Neutral", "☕ Cozy", "😂 Laughing", "😱 Scared", "🤯 Mind-blown", "😴 Sleepy", "🔥 Hyped")
+        AlertDialog.Builder(this)
+            .setTitle("Movie Mood")
+            .setItems(labels) { _, which ->
+                myVibe = keys[which]
+                hapticTap()
+                if (connected) send(JSONObject().put("t", "profile").put("vibe", myVibe).toString())
+                toast("Mood: ${labels[which]}")
+            }
+            .show()
+    }
+
+    private fun showSleepTimerDialog() {
+        val opts = arrayOf("15 minutes", "30 minutes", "60 minutes", "Turn off")
+        val mins = intArrayOf(15, 30, 60, 0)
+        AlertDialog.Builder(this)
+            .setTitle("Sleep Timer (Auto-Pause)")
+            .setItems(opts) { _, which ->
+                sleepTimer?.cancel()
+                val m = mins[which]
+                if (m <= 0) {
+                    sleepMinutesLeft = 0
+                    toast("Sleep timer turned off")
+                } else {
+                    sleepMinutesLeft = m
+                    sleepTimer = object : CountDownTimer(m * 60_000L, 60_000L) {
+                        override fun onTick(ms: Long) {
+                            sleepMinutesLeft = ((ms + 59_999L) / 60_000L).toInt()
+                        }
+                        override fun onFinish() {
+                            sleepMinutesLeft = 0
+                            web.evaluateJavascript("document.querySelectorAll('video').forEach(v=>v.pause());", null)
+                            toast("Sleep timer finished — paused playback. Goodnight!")
+                        }
+                    }.start()
+                    toast("Sleep timer set for $m minutes")
+                }
+            }
+            .show()
+    }
+
+    private fun shareSummary() {
+        val label = displayRoomLabel().ifBlank { "Movie Night" }
+        val text = buildString {
+            append("Watch Party Summary — $label\n")
+            if (chatHistory.isNotEmpty()) {
+                append("\nRecent highlights:\n")
+                chatHistory.takeLast(12).forEach { append("• $it\n") }
+            }
+        }
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        startActivity(Intent.createChooser(intent, "Share Watch Party summary"))
+    }
+
+    private fun showPrivacyDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("Privacy & Safety")
+            .setMessage("• No accounts, emails, or ad trackers.\n• Local files stay on your device; streams & voice use encrypted WebRTC.\n• Optional room passwords are protected with salted scrypt hashing.\n• Use Report in the feedback screen if anything feels unsafe.")
+            .setPositiveButton("Open Full Policy") { _, _ -> open("${server.removeSuffix("/")}/privacy") }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
     private fun forwardToActive(text: String) {
         val id = activeFrameId ?: return
         val vf = frames[id] ?: return
@@ -1736,6 +2100,9 @@ class MainActivity : Activity() {
         lanServer.stop()
         rpsTimer?.cancel()
         rpsDialog?.dismiss()
+        triviaTimer?.cancel()
+        triviaDialog?.dismiss()
+        sleepTimer?.cancel()
         chatDialog?.dismiss()
         val ws = socket
         socket = null
