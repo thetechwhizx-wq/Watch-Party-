@@ -37,6 +37,7 @@ chrome.runtime.onConnect.addListener(port => {
         safePost({ t: 'wp-error', message: 'Invalid server URL' });
         return port.disconnect();
       }
+      const clientId = m.clientId || (`ext-${Math.random().toString(36).slice(2, 10)}`);
 
       ws.onopen = () => {
         ws.send(JSON.stringify({
@@ -44,6 +45,7 @@ chrome.runtime.onConnect.addListener(port => {
           room: m.room,
           name: m.name || 'Guest',
           kind: 'extension',
+          clientId,
           password: m.password || ''
         }));
         if (m.label) {
@@ -55,11 +57,11 @@ chrome.runtime.onConnect.addListener(port => {
       ws.onmessage = e => {
         try {
           const data = JSON.parse(e.data);
-          // Forward playback sync messages and room errors into the page.
-          if (data.t === 'pong' || data.t === 'state') {
+          if (data.t === 'pong' || data.t === 'state' || data.t === 'peers' || data.t === 'reaction-burst' || data.t === 'intermission' || data.t === 'countdown') {
             safePost(data);
-          } else if (data.t === 'welcome' && data.state) {
-            safePost(data.state);
+          } else if (data.t === 'welcome') {
+            if (Array.isArray(data.peers)) safePost({ t: 'peers', peers: data.peers });
+            if (data.state) safePost(data.state);
           } else if (data.t === 'join-error') {
             safePost({ t: 'wp-error', message: data.message || 'Could not join room' });
           } else if (data.t === 'kicked') {

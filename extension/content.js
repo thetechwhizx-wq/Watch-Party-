@@ -156,11 +156,30 @@
     const localPort = chrome.runtime.connect();
     port = localPort;
 
+    let peerCount = 0;
+    const renderExtStatus = (extra = '') => {
+      const cnt = peerCount > 0 ? ` · ${peerCount} in room` : '';
+      setOverlay(`${activeCfg.room}${cnt}${extra}`, '#2dd4a0');
+    };
+
     localPort.onMessage.addListener(m => {
       if (stopped || localPort !== port) return;
       if (m.t === 'open') {
-        setOverlay(`Room ${activeCfg.room}`, '#3dd68c');
+        renderExtStatus();
         sync?.ping();
+      } else if (m.t === 'peers' && Array.isArray(m.peers)) {
+        peerCount = m.peers.length;
+        renderExtStatus();
+      } else if (m.t === 'reaction-burst' && m.emoji) {
+        setOverlay(`${m.name || 'Friend'} ${m.emoji}`, '#f5c451');
+        setTimeout(() => { if (!stopped) renderExtStatus(); }, 2200);
+      } else if (m.t === 'intermission') {
+        if (m.minutes > 0) {
+          activeVideo?.pause?.();
+          setOverlay(`Snack Break (${m.minutes}m)`, '#f5c451');
+        } else {
+          renderExtStatus();
+        }
       } else if (m.t === 'wp-error') {
         setOverlay(m.message || 'Error', '#f87171');
       } else {
