@@ -11,7 +11,7 @@ const DATA_DIR = path.join(ROOT_DIR, 'data');
 const STORE_FILE = path.join(DATA_DIR, 'rooms.json');
 const FEEDBACK_FILE = path.join(DATA_DIR, 'feedback.jsonl');
 const PERSIST_ENABLED = process.env.DISABLE_PERSISTENCE !== '1';
-const APP_VERSION = '2.3.0';
+const APP_VERSION = '3.0.0';
 
 // Explicit allowlist of static files served by the HTTP server.
 const STATIC_FILES = new Map([
@@ -41,12 +41,15 @@ const VALID_THEMES = new Set(['obsidian', 'velvet', 'midnight', 'sepia']);
 const VALID_STATUSES = new Set(['none', 'eating', 'brb', 'headphones', 'hyped']);
 const VALID_SFX = new Set(['dun', 'rimshot', 'pop', 'cheer', 'clap', 'buzzer']);
 const VALID_BINGO_PACKS = new Set(['action', 'horror', 'romcom']);
+const RPS_CHOICES = new Set(['stone', 'paper', 'scissors']);
+const RPS_DURATION_MS = 10000;
 const PERSIST_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
 const rooms = new Map();
 const persistedRooms = new Map();
 const oembedCache = new Map(); // url -> { data, at }
 const feedbackRate = new Map(); // ip -> { count, resetAt }
+const joinRate = new Map(); // ip -> { count, resetAt }
 let saveTimer = null;
 
 // Password hashing (scrypt with random salt; constant-time compare).
@@ -287,12 +290,134 @@ function getOrCreateRoom(code) {
       intermissionUntil: 0,
       subtitle: null,
       stream: null,
+      rps: null,
+      rpsTimer: null,
       stats,
       seq: 0
     };
     rooms.set(code, room);
   }
   return room;
+}
+
+function slugifyRoomName(name) {
+  const s = String(name || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  return s || 'movie-night';
+}
+
+function makeUniqueRoomId(roomName) {
+  const base = slugifyRoomName(roomName);
+  if (!rooms.has(base) && !persistedRooms.has(base)) return base;
+  for (let i = 0; i < 12; i++) {
+    const candidate = `${base}-${safeId(2)}`;
+    if (!rooms.has(candidate) && !persistedRooms.has(candidate)) return candidate;
+  }
+  return `${base}-${safeId(4)}`;
+}
+
+// Match a room by human-friendly name + password (so users never need room codes).
+function findRoomsByName(rawName) {
+  const target = clean(rawName, 60).trim().toLowerCase();
+  const targetSlug = slugifyRoomName(target);
+  if (!target) return [];
+  const activeMatches = [];
+  const savedMatches = [];
+  for (const [id, r] of rooms.entries()) {
+    const title = (r.title || '').trim().toLowerCase();
+    if (title === target || id.toLowerCase() === target || id === targetSlug) {
+      activeMatches.push({ id, title: r.title || id, passwordHash: r.passwordHash, active: true, peers: r.peers.size });
+    }
+  }
+  for (const [id, s] of persistedRooms.entries()) {
+    if (rooms.has(id)) continue;
+    const title = (s.title || '').trim().toLowerCase();
+    if (title === target || id.toLowerCase() === target || id === targetSlug) {
+      savedMatches.push({ id, title: s.title || id, passwordHash: s.passwordHash || '', active: false, peers: 0 });
+    }
+  }
+  // Prefer active rooms with more peers first, then saved rooms.
+  activeMatches.sort((a, b) => b.peers - a.peers);
+  return [...activeMatches, ...savedMatches];
+}
+
+function serializeRps(room, reveal = false) {
+  const rps = room.rps;
+  if (!rps) return null;
+  const pickedIds = [...rps.picks.keys()];
+  const pickedNames = [...rps.picks.values()].map(p => p.name);
+  const base = {
+    id: rps.id,
+    status: rps.status,
+    startedBy: rps.startedBy,
+    startedAt: rps.startedAt,
+    endsAt: rps.endsAt,
+    pickedIds,
+    pickedNames,
+    participantCount: Math.max(room.peers.size, pickedIds.length)
+  };
+  if (reveal || rps.status === 'result') {
+    base.picks = [...rps.picks.values()];
+    base.winners = rps.winners || [];
+    base.winningChoice = rps.winningChoice || null;
+    base.outcome = rps.outcome || 'none';
+    base.headline = rps.headline || '';
+  }
+  return base;
+}
+
+function rpsBeats(a, b) {
+  return (a === 'stone' && b === 'scissors')
+    || (a === 'scissors' && b === 'paper')
+    || (a === 'paper' && b === 'stone');
+}
+
+function resolveRps(room, roundId) {
+  const rps = room.rps;
+  if (!rps || rps.id !== roundId || rps.status !== 'picking') return;
+  clearTimeout(room.rpsTimer);
+  room.rpsTimer = null;
+  rps.status = 'result';
+
+  const entries = [...rps.picks.values()];
+  if (entries.length === 0) {
+    rps.outcome = 'none';
+    rps.winners = [];
+    rps.winningChoice = null;
+    rps.headline = 'No one picked in time — play again!';
+  } else if (entries.length === 1) {
+    const only = entries[0];
+    rps.outcome = 'win';
+    rps.winners = [only];
+    rps.winningChoice = only.choice;
+    rps.headline = `${only.name} wins — they get to decide!`;
+  } else {
+    const distinct = [...new Set(entries.map(e => e.choice))];
+    if (distinct.length !== 2) {
+      rps.outcome = 'draw';
+      rps.winners = [];
+      rps.winningChoice = null;
+      rps.headline = "It's a draw! Rematch?";
+    } else {
+      const [c1, c2] = distinct;
+      const winChoice = rpsBeats(c1, c2) ? c1 : c2;
+      const winners = entries.filter(e => e.choice === winChoice);
+      rps.outcome = 'win';
+      rps.winners = winners;
+      rps.winningChoice = winChoice;
+      const names = winners.map(w => w.name);
+      rps.headline = names.length === 1
+        ? `${names[0]} wins — they get to decide!`
+        : `${names.join(' & ')} win — they get to decide!`;
+    }
+  }
+
+  const payload = serializeRps(room, true);
+  broadcast(room, { t: 'rps-result', rps: payload });
+  broadcast(room, { t: 'chat', name: '•', system: true, text: `Stone · Paper · Scissors: ${rps.headline}` });
 }
 
 function canControl(room, peerId) {
@@ -332,6 +457,8 @@ function removePeerFromRoom(room, peerId, silent = false) {
       broadcast(room, { t: 'chat', name: '•', system: true, text: `${existing.name} left (${room.peers.size} connected)` });
     }
   } else {
+    clearTimeout(room.rpsTimer);
+    room.rpsTimer = null;
     persistedRooms.set(room.code, serializeRoomForStore(room));
     scheduleSave();
     rooms.delete(room.code);
@@ -511,7 +638,7 @@ const server = http.createServer(async (req, res) => {
     const preview = getRoomPreview(code);
     if (!preview) {
       res.writeHead(400, { ...SEC_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ error: 'Invalid room code' }));
+      return res.end(JSON.stringify({ error: 'Invalid room name' }));
     }
     res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     return res.end(JSON.stringify(preview));
@@ -646,10 +773,8 @@ const server = http.createServer(async (req, res) => {
       try {
         let html = fs.readFileSync(filePath, 'utf8');
         const preview = getRoomPreview(roomParam);
-        const safeRoom = escapeHtml(roomParam);
-        const titleStr = preview?.title
-          ? `${escapeHtml(preview.title)} — Watch Party (${safeRoom})`
-          : `Watch Party — Room ${safeRoom}`;
+        const safeRoom = escapeHtml(preview?.title || roomParam);
+        const titleStr = `Watch Party — ${safeRoom}`;
         const descStr = preview?.active
           ? `${preview.peers} friend${preview.peers === 1 ? '' : 's'} watching${preview.videoTitle ? ` ${escapeHtml(preview.videoTitle)}` : ''} right now. Join in tight sync!`
           : 'Watch movies, YouTube, and streams together in tight sync with voice chat.';
@@ -681,9 +806,10 @@ const heartbeatInterval = setInterval(() => {
 
 wss.on('close', () => { clearInterval(heartbeatInterval); flushStore(); });
 
-wss.on('connection', ws => {
+wss.on('connection', (ws, req) => {
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
+  const clientIp = req?.socket?.remoteAddress || 'unknown';
 
   const peerId = safeId(6);
   let room = null;
@@ -709,9 +835,17 @@ wss.on('connection', ws => {
 
     if (type === 'join') {
       if (room) return;
-      const code = clean(message.room, 48).trim();
-      if (!code) return;
+      const now = Date.now();
+      const jBucket = joinRate.get(clientIp) || { count: 0, resetAt: now + 60000 };
+      if (now > jBucket.resetAt) { jBucket.count = 0; jBucket.resetAt = now + 60000; }
+      if (++jBucket.count > 25) {
+        return send(ws, { t: 'join-error', message: 'Too many join attempts. Please wait a minute.' });
+      }
+      joinRate.set(clientIp, jBucket);
 
+      const action = message.action === 'create' ? 'create' : (message.action === 'join' ? 'join' : 'auto');
+      const requestedName = clean(message.roomName || message.initialTitle || '', 60).trim();
+      let code = clean(message.room, 48).trim();
       const name = clean(message.name, 28).trim() || 'Guest';
       const rawKind = clean(message.kind, 16).trim();
       const kind = ['web', 'extension', 'android'].includes(rawKind) ? rawKind : 'web';
@@ -720,6 +854,31 @@ wss.on('connection', ws => {
       const avatar = clean(message.avatar, 12).trim();
       const avatarColor = /^#[0-9a-fA-F]{6}$|^hsl\(\d{1,3}\s+\d{1,3}%\s+\d{1,3}%\)$/.test(clean(message.avatarColor, 32))
         ? clean(message.avatarColor, 32) : '';
+
+      let matchedByName = false;
+      if (!code && requestedName) {
+        if (action === 'create') {
+          code = makeUniqueRoomId(requestedName);
+        } else {
+          const matches = findRoomsByName(requestedName);
+          if (matches.length === 0) {
+            if (action === 'join') {
+              return send(ws, { t: 'join-error', message: `No room named "${requestedName}" found. Check spelling or ask for an invite link.` });
+            }
+            code = slugifyRoomName(requestedName);
+          } else {
+            // If multiple rooms share the same name, pick one matching the supplied password.
+            const pwdMatch = matches.find(m => !m.passwordHash || verifyPassword(attemptPwd, m.passwordHash));
+            code = pwdMatch ? pwdMatch.id : matches[0].id;
+            matchedByName = true;
+          }
+        }
+      } else if (!code && action === 'create') {
+        code = makeUniqueRoomId('Movie Night');
+      }
+      if (!code) {
+        return send(ws, { t: 'join-error', message: 'Enter a room name to continue.' });
+      }
 
       const targetRoom = getOrCreateRoom(code);
 
@@ -751,7 +910,7 @@ wss.on('connection', ws => {
       }
 
       if (!replacedExisting && targetRoom.passwordHash && !verifyPassword(attemptPwd, targetRoom.passwordHash)) {
-        send(ws, { t: 'join-error', message: 'Wrong room password. Ask the host for the password.' });
+        send(ws, { t: 'join-error', message: matchedByName ? 'Wrong password for this room. Check with the host.' : 'Wrong room password. Ask the host for the password.' });
         return;
       }
 
@@ -774,14 +933,20 @@ wss.on('connection', ws => {
       };
       room.peers.set(peerId, peer);
       if (!room.hostId || wasHost) room.hostId = peerId;
-      // Optional password set by room creator when joining a brand new room.
-      if (!replacedExisting && room.peers.size === 1 && !room.passwordHash && typeof message.initialPassword === 'string' && message.initialPassword.trim()) {
-        room.passwordHash = hashPassword(clean(message.initialPassword, 64));
-        scheduleSave();
-      }
-      if (!replacedExisting && room.peers.size === 1 && !room.title && typeof message.initialTitle === 'string' && message.initialTitle.trim()) {
-        room.title = clean(message.initialTitle, 60).trim();
-        scheduleSave();
+      // Optional password, title, and visibility set by room creator when joining a brand new room.
+      if (!replacedExisting && room.peers.size === 1) {
+        if (!room.passwordHash && typeof message.initialPassword === 'string' && message.initialPassword.trim()) {
+          room.passwordHash = hashPassword(clean(message.initialPassword, 64));
+          scheduleSave();
+        }
+        if (!room.title && requestedName) {
+          room.title = requestedName;
+          scheduleSave();
+        }
+        if (typeof message.isPublic === 'boolean' && !room.passwordHash && message.isPublic) {
+          room.isPublic = true;
+          scheduleSave();
+        }
       }
 
       send(ws, {
@@ -805,6 +970,7 @@ wss.on('connection', ws => {
         chatHistory: room.chatHistory.slice(-40),
         subtitle: room.subtitle ? { name: room.subtitle.name, by: room.subtitle.by, vtt: room.subtitle.vtt } : null,
         stream: room.stream,
+        rps: room.rps ? serializeRps(room, room.rps.status === 'result') : null,
         video: room.video,
         videoMeta: room.videoMeta,
         state: room.state
@@ -1299,6 +1465,45 @@ wss.on('connection', ws => {
       return;
     }
 
+    // Fun feature: Stone · Paper · Scissors (10s countdown decider)
+    if (type === 'rps-start') {
+      clearTimeout(room.rpsTimer);
+      room.rpsTimer = null;
+      const roundId = safeId(4);
+      const now = Date.now();
+      room.rps = {
+        id: roundId,
+        status: 'picking',
+        startedBy: peer.name,
+        startedAt: now,
+        endsAt: now + RPS_DURATION_MS,
+        picks: new Map(),
+        winners: [],
+        winningChoice: null,
+        outcome: null,
+        headline: ''
+      };
+      room.rpsTimer = setTimeout(() => resolveRps(room, roundId), RPS_DURATION_MS + 100);
+      broadcast(room, { t: 'rps', rps: serializeRps(room, false) });
+      broadcast(room, { t: 'chat', name: '•', system: true, text: `${peer.name} started Stone · Paper · Scissors — 10s to pick!` });
+      return;
+    }
+
+    if (type === 'rps-pick') {
+      const rps = room.rps;
+      if (!rps || rps.status !== 'picking') return;
+      if (Date.now() > rps.endsAt + 200) return resolveRps(room, rps.id);
+      const choice = clean(message.choice, 16).toLowerCase();
+      if (!RPS_CHOICES.has(choice)) return;
+      rps.picks.set(peerId, { id: peerId, name: peer.name, choice });
+      broadcast(room, { t: 'rps', rps: serializeRps(room, false) });
+      // Auto-reveal immediately once every connected player (>=2) has locked in a pick!
+      if (room.peers.size >= 2 && rps.picks.size >= room.peers.size) {
+        resolveRps(room, rps.id);
+      }
+      return;
+    }
+
     // Background P2P Episode Transfer (WebRTC DataChannel signaling)
     if (type === 'file-offer') {
       const name = clean(message.name, 160).trim() || 'movie.mp4';
@@ -1453,6 +1658,10 @@ server.listen(PORT, '0.0.0.0', () => {
 server.on('error', err => console.error('HTTP server error:', err));
 
 const shutdown = () => {
+  for (const r of rooms.values()) {
+    clearTimeout(r.rpsTimer);
+    r.rpsTimer = null;
+  }
   flushStore();
   clearInterval(heartbeatInterval);
   try { wss.close(); } catch {}

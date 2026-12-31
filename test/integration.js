@@ -190,10 +190,90 @@ async function testPersistenceAcrossRestart() {
   }
 }
 
+async function testRoomNameJoinAndRps() {
+  const port = 3464;
+  const child = await startServer(port, { DISABLE_PERSISTENCE: '1' });
+  try {
+    // 1. Two separate rooms created with identical name "Movie Night" & distinct passwords
+    const a1 = await connectWs(port);
+    a1.sendJson({ t: 'join', action: 'create', roomName: 'Movie Night', name: 'Alice', password: 'cats', initialPassword: 'cats' });
+    const a1Wel = await a1.next(m => m.t === 'welcome');
+    assert.strictEqual(a1Wel.settings.title, 'Movie Night');
+
+    const b1 = await connectWs(port);
+    b1.sendJson({ t: 'join', action: 'create', roomName: 'Movie Night', name: 'Bob', password: 'dogs', initialPassword: 'dogs' });
+    const b1Wel = await b1.next(m => m.t === 'welcome');
+    assert.notStrictEqual(a1Wel.room, b1Wel.room, 'Distinct rooms with same name must get unique internal IDs');
+
+    // 2. Join by Room Name + Password routes cleanly to the right room!
+    const a2 = await connectWs(port);
+    a2.sendJson({ t: 'join', action: 'join', roomName: 'movie night', name: 'Aiden', password: 'cats' });
+    const a2Wel = await a2.next(m => m.t === 'welcome');
+    assert.strictEqual(a2Wel.room, a1Wel.room, 'Joining by name+password should match Alice’s room');
+
+    // 3. Explicit join for nonexistent room name returns helpful error
+    const missing = await connectWs(port);
+    missing.sendJson({ t: 'join', action: 'join', roomName: 'No Such Screening Room' });
+    const mErr = await missing.next(m => m.t === 'join-error');
+    assert.ok(mErr.message.includes('No room named'), 'Missing room name join must return clear error');
+    missing.close();
+
+    // 4. Wrong password rejected
+    const badPwd = await connectWs(port);
+    badPwd.sendJson({ t: 'join', action: 'join', roomName: 'Movie Night', name: 'Eve', password: 'wrong' });
+    const pErr = await badPwd.next(m => m.t === 'join-error');
+    assert.ok(pErr.message.toLowerCase().includes('password'), 'Wrong password must be rejected');
+    badPwd.close();
+
+    // 5. Stone · Paper · Scissors 2-player win (hidden picks + early reveal!)
+    a1.sendJson({ t: 'rps-start' });
+    const startMsg = await a2.next(m => m.t === 'rps' && m.rps.status === 'picking');
+    assert.ok(startMsg.rps.endsAt - startMsg.rps.startedAt === 10000, 'RPS round must have a 10s pick window');
+    assert.strictEqual(startMsg.rps.picks, undefined, 'Picks must stay hidden before reveal');
+
+    a1.sendJson({ t: 'rps-pick', choice: 'stone' });
+    const midMsg = await a2.next(m => m.t === 'rps' && m.rps.pickedNames.includes('Alice'));
+    assert.strictEqual(midMsg.rps.picks, undefined, 'Opponent choice must remain secret while picking');
+
+    a2.sendJson({ t: 'rps-pick', choice: 'scissors' });
+    const resWin = await a1.next(m => m.t === 'rps-result');
+    assert.strictEqual(resWin.rps.outcome, 'win');
+    assert.strictEqual(resWin.rps.winners[0].name, 'Alice');
+    assert.ok(resWin.rps.headline.includes('Alice wins') && resWin.rps.headline.includes('decide'));
+
+    // 6. 2-player draw
+    a1.sendJson({ t: 'rps-start' });
+    await a2.next(m => m.t === 'rps' && m.rps.status === 'picking');
+    a1.sendJson({ t: 'rps-pick', choice: 'paper' });
+    a2.sendJson({ t: 'rps-pick', choice: 'paper' });
+    const resDraw = await a1.next(m => m.t === 'rps-result');
+    assert.strictEqual(resDraw.rps.outcome, 'draw');
+
+    // 7. 3-player multi-winner (2 stone vs 1 scissors)
+    const a3 = await connectWs(port);
+    a3.sendJson({ t: 'join', action: 'join', roomName: 'Movie Night', name: 'Cara', password: 'cats' });
+    await a3.next(m => m.t === 'welcome');
+    a1.sendJson({ t: 'rps-start' });
+    await a3.next(m => m.t === 'rps' && m.rps.status === 'picking');
+    a1.sendJson({ t: 'rps-pick', choice: 'stone' });
+    a2.sendJson({ t: 'rps-pick', choice: 'stone' });
+    a3.sendJson({ t: 'rps-pick', choice: 'scissors' });
+    const resMulti = await a3.next(m => m.t === 'rps-result');
+    assert.strictEqual(resMulti.rps.outcome, 'win');
+    assert.strictEqual(resMulti.rps.winners.length, 2, 'Both Stone pickers should win together');
+
+    a1.close(); a2.close(); a3.close(); b1.close();
+    console.log('PASS: room name+password routing & Stone·Paper·Scissors 10s game tests');
+  } finally {
+    child.kill();
+  }
+}
+
 (async () => {
   await testFeedbackTokenAuth();
   await testFiveUserRoomStress();
   await testPersistenceAcrossRestart();
+  await testRoomNameJoinAndRps();
 })().catch(err => {
   console.error('INTEGRATION TEST FAILED:', err);
   process.exit(1);

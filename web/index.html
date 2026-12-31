@@ -33,7 +33,7 @@
           <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M7 5l12 7-12 7V5z"/></svg>
         </span>
         <span>Watch Party</span>
-        <span class="version-tag">2.3</span>
+        <span class="version-tag">3.0</span>
       </div>
       <div class="lobby-nav-actions">
         <button id="lobbyDemoBtn" class="small ghost" type="button">Try Demo Reel</button>
@@ -45,28 +45,28 @@
       <section class="lobby-hero">
         <h1>Movie night,<br>perfectly in sync.</h1>
         <p class="lobby-lead">
-          Stream local 4K files, YouTube, or any browser tab together with studio-tuned audio, voice chat, and zero accounts required.
+          Pick a room name and password, invite your friends with one link, and watch local 4K movies, YouTube, or streams together with smooth audio and zero accounts.
         </p>
 
         <div class="feature-strip">
           <div class="feature-item">
-            <strong>Zero-buffer local sync</strong>
-            <span>Match files or send lossless P2P copies</span>
+            <strong>Smooth, buffer-free sync</strong>
+            <span>Adaptive WebRTC + lossless local file sync</span>
           </div>
           <div class="feature-item">
             <strong>Built-in voice studio</strong>
-            <span>Noise gate, movie ducking, EQ &amp; FX</span>
+            <span>Dialogue clarity, auto-ducking &amp; mic gate</span>
           </div>
           <div class="feature-item">
-            <strong>Made for real rooms</strong>
-            <span>QR invites, bookmarks, bingo &amp; recap</span>
+            <strong>Stone · Paper · Scissors</strong>
+            <span>10-second live decider to pick tonight's movie</span>
           </div>
         </div>
 
         <div id="lobbyPreview" class="lobby-preview" hidden>
           <div class="lobby-preview-head">
             <span class="status-pill ok"><span class="dot"></span><span id="previewStatus">Room live</span></span>
-            <span id="previewLock" class="preview-lock" hidden>Locked</span>
+            <span id="previewLock" class="preview-lock" hidden>Password protected</span>
           </div>
           <div id="previewTitle" class="preview-title">Room</div>
           <div id="previewMeta" class="preview-meta"></div>
@@ -82,9 +82,14 @@
       </section>
 
       <section class="lobby-card" aria-label="Create or join a screening room">
+        <div class="mode-switch" role="tablist" aria-label="Room action">
+          <button id="lobbyTabCreate" class="mode-tab active" type="button" role="tab" aria-selected="true">Create Room</button>
+          <button id="lobbyTabJoin" class="mode-tab" type="button" role="tab" aria-selected="false">Join Room</button>
+        </div>
+
         <div class="lobby-card-head">
-          <h2>Enter screening room</h2>
-          <p>Create a new room or paste a friend's code to jump in.</p>
+          <h2 id="lobbyCardTitle">Start a screening room</h2>
+          <p id="lobbyCardSub">Name your room and set a password to keep it private.</p>
         </div>
 
         <div class="field">
@@ -100,26 +105,30 @@
           </div>
         </div>
 
-        <div class="field">
-          <label for="code">Room code</label>
-          <div class="input-with-action">
-            <input id="code" type="text" placeholder="Leave blank for a random room" autocapitalize="off" autocomplete="off" maxlength="48">
-            <button id="genCodeBtn" class="inline-action" type="button" title="Generate memorable room code" aria-label="Generate room code">↻ New</button>
-          </div>
+        <div class="field" id="roomNameField">
+          <label for="roomName" id="roomNameLabel">Room name</label>
+          <input id="roomName" type="text" placeholder="e.g. Friday Movie Night" autocomplete="off" maxlength="60">
         </div>
 
         <div class="field">
-          <label for="roomPwd">Room password (optional)</label>
+          <label for="roomPwd" id="roomPwdLabel">Password (optional)</label>
           <div class="input-with-action">
-            <input id="roomPwd" type="password" placeholder="Optional password" maxlength="64" autocomplete="off">
+            <input id="roomPwd" type="password" placeholder="Keep it private" maxlength="64" autocomplete="off">
             <button id="togglePwdBtn" class="inline-action" type="button" aria-label="Show password">Show</button>
           </div>
         </div>
 
-        <div class="lobby-actions">
-          <button id="createBtn" class="primary" type="button">Create Room</button>
-          <button id="join" type="button">Join Room</button>
+        <label class="switch-row compact" id="lobbyPublicRow">
+          <input type="checkbox" id="lobbyPublicCheck">
+          <span class="switch-ui"></span>
+          <span>Show in <strong>Happening Now</strong> (only when no password is set)</span>
+        </label>
+
+        <div class="lobby-actions single">
+          <button id="lobbySubmitBtn" class="primary" type="button">Create Room</button>
         </div>
+
+        <p class="lobby-hint-line" id="lobbyHintLine">Friends join with the same room name &amp; password — or one invite link.</p>
 
         <button id="rejoinBtn" class="recent-chip" type="button" hidden>
           <span id="rejoinLabel">Rejoin last room</span>
@@ -138,15 +147,14 @@
   <main id="room" hidden>
     <header class="topbar">
       <div class="topbar-left">
-        <button id="brandHomeBtn" class="brand-btn" type="button" title="Watch Party home">
+        <button id="brandHomeBtn" class="brand-btn" type="button" title="Back to lobby">
           <span class="brand-mark sm">
             <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M7 5l12 7-12 7V5z"/></svg>
           </span>
         </button>
 
         <button id="roomBadge" class="room-badge" type="button" title="Invite friends &amp; QR code">
-          <span id="roomTitleText" class="room-title-text">Room</span>
-          <code id="roomCode">—</code>
+          <span id="roomTitleText" class="room-title-text">Movie Night</span>
           <span id="roomLockIcon" class="lock-badge" hidden aria-label="Password protected">🔒</span>
         </button>
 
@@ -217,12 +225,24 @@
               <button id="intermissionResumeBtn" class="small primary" type="button" style="margin-top:8px">End Break</button>
             </div>
 
+            <div id="streamBufferingOverlay" class="buffering-overlay" hidden>
+              <div class="buf-spinner" aria-hidden="true"></div>
+              <strong id="bufTitle">Buffering stream…</strong>
+              <span id="bufSub" class="hint">Smoothing connection. If this keeps happening, use Both Have the File.</span>
+              <button id="bufRetryBtn" class="small primary" type="button" style="margin-top:6px">Retry Connection</button>
+            </div>
+
+            <div id="rpsToastBanner" class="rps-toast-banner" hidden>
+              <span id="rpsBannerText">Stone · Paper · Scissors — 10s to pick!</span>
+              <button id="rpsBannerPlayBtn" class="small primary" type="button">Pick now</button>
+            </div>
+
             <!-- Stage host (video, iframe, demo canvas, or centered empty chooser) -->
             <div id="screen">
               <div id="emptyStage" class="empty-stage">
                 <div class="empty-head">
                   <h2>What are we watching?</h2>
-                  <p>Pick a source to start — drag &amp; drop a video or subtitle file anytime.</p>
+                  <p>Pick how you want to watch — drag &amp; drop a video or subtitle file anytime.</p>
                 </div>
 
                 <div id="chooser" class="chooser">
@@ -232,7 +252,7 @@
                     </span>
                     <span class="choice-text">
                       <strong>Both Have the File</strong>
-                      <span>Original 4K quality · Zero buffer</span>
+                      <span>Best 4K quality · Zero buffering</span>
                     </span>
                     <input type="file" id="fileLocal" accept="video/*" hidden>
                   </label>
@@ -243,7 +263,7 @@
                     </span>
                     <span class="choice-text">
                       <strong>Stream to Friend</strong>
-                      <span>Only one person needs the file</span>
+                      <span>Only you need the file downloaded</span>
                     </span>
                     <input type="file" id="fileStream" accept="video/*" hidden>
                   </label>
@@ -272,7 +292,10 @@
                 <div class="empty-foot">
                   <button id="playDemoBtn" class="demo-launch-btn" type="button">
                     <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true"><path d="M7 5l12 7-12 7V5z"/></svg>
-                    <span>Watch 90s Built-in Demo Reel</span>
+                    <span>Watch 90s Demo Reel</span>
+                  </button>
+                  <button id="emptyRpsBtn" class="demo-launch-btn secondary" type="button">
+                    <span>✊✋✌️ Who picks? (10s)</span>
                   </button>
                 </div>
               </div>
@@ -434,11 +457,11 @@
             <button id="subStyleBtn" class="small ghost" type="button" hidden>CC Style</button>
             <button id="sendCopyBtn" class="small ghost" type="button" hidden title="Send exact lossless file copy via P2P">Send Copy</button>
             <button id="pipBtn" class="small ghost" type="button" hidden title="Picture-in-Picture">PiP</button>
-            <select id="streamQuality" class="small-select" hidden title="Stream quality">
-              <option value="smooth">Smooth (1 Mbps)</option>
-              <option value="balanced" selected>Balanced (2.2 Mbps)</option>
-              <option value="high">High (4.5 Mbps)</option>
-              <option value="ultra">Ultra (8 Mbps)</option>
+            <select id="streamQuality" class="small-select" hidden title="Stream quality (caps fps for smooth playback)">
+              <option value="smooth">Smooth (0.9 Mbps · 24fps)</option>
+              <option value="balanced" selected>Balanced (1.8 Mbps · 30fps)</option>
+              <option value="high">High (3.6 Mbps · 30fps)</option>
+              <option value="ultra">Ultra (6.0 Mbps · 30fps)</option>
             </select>
             <button id="stopStreamFile" class="danger small" type="button" hidden>Stop</button>
             <button id="changeVideoBtn" class="small ghost" type="button" hidden>Change</button>
@@ -566,7 +589,7 @@
 
           <div class="chat-input-wrap">
             <button id="pollOpenBtn" class="small ghost tool-btn" type="button" title="Create a quick poll">Poll</button>
-            <button id="dropTsBtn" class="small ghost tool-btn" type="button" title="Tag current video timestamp" aria-label="Tag timestamp" aria-pressed="false">@t</button>
+            <button id="dropTsBtn" class="small ghost tool-btn" type="button" title="Attach current video time to your message" aria-label="Attach video timestamp" aria-pressed="false">Time</button>
             <input id="msg" type="text" placeholder="Message or ||spoiler||" maxlength="400" enterkeyhint="send" aria-label="Chat message">
             <button id="say" class="primary small" type="button">Send</button>
           </div>
@@ -636,9 +659,46 @@
           </div>
         </div>
 
-        <!-- TAB 3: PLAY (Night Streak, Intermission, Soundboard, Predictions, Bingo) -->
+        <!-- TAB 3: PLAY (Stone·Paper·Scissors, Night Streak, Intermission, Soundboard, Predictions, Bingo) -->
         <div class="rail-pane" id="pane-play" role="tabpanel" hidden>
           <div class="rail-scroll">
+            <div class="rail-section rps-card" id="rpsCard">
+              <div class="pane-toolbar">
+                <span class="pane-label">Who Decides?</span>
+                <span id="rpsTimerPill" class="rps-timer-pill" hidden>10s</span>
+              </div>
+              <div id="rpsSub" class="rps-sub">Play Stone · Paper · Scissors — 10 seconds to pick. Winner chooses what to watch!</div>
+
+              <div id="rpsIdleWrap">
+                <button id="rpsStartBtn" class="small primary" type="button" style="width:100%">Start 10s Round</button>
+              </div>
+
+              <div id="rpsPlayWrap" hidden>
+                <div class="rps-progress-track"><div id="rpsProgressFill" class="rps-progress-fill"></div></div>
+                <div class="rps-choices">
+                  <button class="rps-choice-btn" data-rps="stone" type="button">
+                    <span class="rps-emoji">✊</span>
+                    <span>Stone</span>
+                  </button>
+                  <button class="rps-choice-btn" data-rps="paper" type="button">
+                    <span class="rps-emoji">✋</span>
+                    <span>Paper</span>
+                  </button>
+                  <button class="rps-choice-btn" data-rps="scissors" type="button">
+                    <span class="rps-emoji">✌️</span>
+                    <span>Scissors</span>
+                  </button>
+                </div>
+                <div id="rpsPickedChips" class="rps-picked-chips"></div>
+              </div>
+
+              <div id="rpsResultWrap" hidden>
+                <div id="rpsHeadline" class="rps-headline">Winner!</div>
+                <div id="rpsRevealList" class="rps-reveal-list"></div>
+                <button id="rpsAgainBtn" class="small primary" type="button" style="width:100%;margin-top:8px">Play Again (10s)</button>
+              </div>
+            </div>
+
             <div class="rail-section night-card">
               <div>
                 <div class="pane-label">Movie Night Streak</div>
@@ -747,7 +807,7 @@
                 <button id="startCountdownBtn" class="small primary" type="button">3-2-1 Play</button>
               </div>
               <div class="field">
-                <label for="setRoomTitle">Room title</label>
+                <label for="setRoomTitle">Room name</label>
                 <input id="setRoomTitle" type="text" placeholder="e.g. Friday Sci-Fi Night" maxlength="60">
               </div>
               <div class="field">
@@ -882,8 +942,8 @@
       <div class="qr-wrap" id="inviteQrWrap"></div>
       <p class="hint" style="text-align:center">Scan with a phone camera to join instantly.</p>
       <div class="invite-code-box">
-        <div><span class="hint">Room code</span><div id="inviteCodeBig" class="code-big">—</div></div>
-        <button id="copyCodeBtn" class="small" type="button">Copy code</button>
+        <div><span class="hint">Room name</span><div id="inviteRoomNameBig" class="code-big">—</div></div>
+        <button id="copyRoomNameBtn" class="small" type="button">Copy name</button>
       </div>
       <div class="input-with-action">
         <input id="inviteUrlInput" type="text" readonly aria-label="Invite URL">
@@ -894,7 +954,7 @@
         <a id="waShareLink" class="btn-link small" target="_blank" rel="noopener noreferrer">WhatsApp</a>
         <a id="tgShareLink" class="btn-link small" target="_blank" rel="noopener noreferrer">Telegram</a>
       </div>
-      <p id="invitePwdNote" class="hint warn" hidden>This room is password-protected. Share the password separately.</p>
+      <p id="invitePwdNote" class="hint warn" hidden>This room is password-protected. Share the password with your friends.</p>
     </div>
   </div>
 

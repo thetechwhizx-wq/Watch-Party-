@@ -10,11 +10,12 @@ const fmtDur = sec => {
   return h > 0 ? `${h}h ${m}m` : `${m}:${String(r).padStart(2, '0')}`;
 };
 
+let invitedRoomId = '';
 chrome.storage.local.get(keys).then(saved => {
   for (const k of keys) $(k).value = saved[k] || '';
 });
 
-// Auto-fill server and room when pasting a Watch Party invite link.
+// Auto-fill server and silent roomId when pasting a Watch Party invite link.
 $('invite').addEventListener('input', () => {
   const raw = $('invite').value.trim();
   try {
@@ -22,12 +23,16 @@ $('invite').addEventListener('input', () => {
     const room = u.searchParams.get('room');
     if (u.protocol === 'http:' || u.protocol === 'https:') {
       $('server').value = u.origin;
-      if (room) $('room').value = room;
+      if (room) {
+        invitedRoomId = room;
+        if (!$('room').value.trim()) $('room').value = room;
+      }
     }
   } catch {
-    // Wait until a full URL is pasted.
+    invitedRoomId = '';
   }
 });
+$('room').addEventListener('input', () => { invitedRoomId = ''; });
 
 (async () => {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -105,8 +110,8 @@ $('invite').addEventListener('input', () => {
       btn.onclick = async () => {
         const cfg = Object.fromEntries(keys.map(k => [k, $(k).value.trim()]));
         const password = $('password')?.value || '';
-        if (!cfg.server || !cfg.room) {
-          $('status').textContent = 'Enter your server URL and room code (or paste an invite link).';
+        if (!cfg.server || (!cfg.room && !invitedRoomId)) {
+          $('status').textContent = 'Enter your server URL and room name (or paste an invite link).';
           return;
         }
         if (!/^https?:\/\//i.test(cfg.server)) {
@@ -118,8 +123,8 @@ $('invite').addEventListener('input', () => {
           target: { tabId: tab.id, frameIds: [info.frameId] },
           files: ['sync.js', 'content.js']
         });
-        await chrome.tabs.sendMessage(tab.id, { ...cfg, password, index: info.index }, { frameId: info.frameId });
-        $('status').textContent = `Synced to room "${cfg.room}". Look for the overlay pill on the video.`;
+        await chrome.tabs.sendMessage(tab.id, { ...cfg, roomId: invitedRoomId, password, index: info.index }, { frameId: info.frameId });
+        $('status').textContent = `Synced to "${cfg.room || invitedRoomId}". Look for the pill on the video.`;
         $('disconnect').hidden = false;
       };
       $('list').append(btn);

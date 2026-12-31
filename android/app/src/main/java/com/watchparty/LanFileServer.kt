@@ -72,6 +72,8 @@ class LanFileServer(private val context: Context) {
     private fun handle(socket: Socket) {
         runCatching {
             socket.soTimeout = 30000
+            socket.tcpNoDelay = true
+            socket.sendBufferSize = 256 * 1024
             socket.use { s ->
                 val reader = BufferedReader(InputStreamReader(s.getInputStream()))
                 val reqLine = reader.readLine() ?: return
@@ -142,6 +144,7 @@ class LanFileServer(private val context: Context) {
                     append("Content-Type: $safeMime\r\n")
                     append("Content-Disposition: inline; filename=\"$safeName\"\r\n")
                     append("Accept-Ranges: bytes\r\n")
+                    append("Cache-Control: no-store\r\n")
                     append("Content-Length: $contentLen\r\n")
                     if (partial) append("Content-Range: bytes $start-$end/$total\r\n")
                     append("Access-Control-Allow-Origin: *\r\n")
@@ -155,7 +158,7 @@ class LanFileServer(private val context: Context) {
                 }
 
                 context.contentResolver.openInputStream(uri)?.use { input ->
-                    val buf = ByteArray(64 * 1024)
+                    val buf = ByteArray(128 * 1024)
                     var remainingToSkip = start
                     while (remainingToSkip > 0L) {
                         val skipped = input.skip(remainingToSkip)

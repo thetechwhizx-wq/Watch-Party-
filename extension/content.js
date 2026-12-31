@@ -180,6 +180,11 @@
         } else {
           renderExtStatus();
         }
+      } else if (m.t === 'rps' && m.rps?.status === 'picking') {
+        setOverlay('Stone·Paper·Scissors — 10s!', '#f5c451');
+      } else if (m.t === 'rps-result' && m.rps?.headline) {
+        setOverlay(m.rps.headline, '#2dd4a0');
+        setTimeout(() => { if (!stopped) renderExtStatus(); }, 4500);
       } else if (m.t === 'wp-error') {
         setOverlay(m.message || 'Error', '#f87171');
       } else {
@@ -198,6 +203,7 @@
     localPort.postMessage({
       open: activeCfg.server,
       room: activeCfg.room,
+      roomId: activeCfg.roomId || '',
       name: activeCfg.name,
       password: activeCfg.password || '',
       label: `${document.title || location.hostname}, ${dur}s`

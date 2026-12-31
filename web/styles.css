@@ -1836,13 +1836,13 @@ button.ptt-holding { background: var(--good); color: var(--accent-ink); }
   opacity: 1;
 }
 
-/* Toast — positioned cleanly beneath the header so it never covers bottom controls */
+/* Toast — anchored cleanly along the bottom edge so it never covers top banners or stage buttons */
 #toast {
   position: fixed;
-  top: 62px;
+  bottom: 18px;
   left: 50%;
   transform: translateX(-50%);
-  background: var(--surface-3);
+  background: rgba(18, 22, 30, 0.96);
   border: 1px solid var(--border-strong);
   color: var(--text);
   padding: 8px 16px;
@@ -1924,7 +1924,6 @@ button.ptt-holding { background: var(--good); color: var(--accent-ink); }
   .stage-frame { aspect-ratio: auto; min-height: 360px; }
   .screen-wrap { min-height: 360px; }
   .cc-vol { display: none; }
-  .room-title-text { display: none; }
   .topbar-right { width: 100%; justify-content: flex-end; }
   .now-playing-text { max-width: 140px; }
 }
@@ -2102,3 +2101,269 @@ button#raiseHandBtn.active {
 #log[data-filter="ts"] .msg:not(:has(.ts-chip)),
 #log[data-filter="ts"] .poll-card,
 #log[data-filter="ts"] .pred-card { display: none; }
+
+/* ==================== v3.0 CLARITY REDESIGN & RPS ==================== */
+
+/* Segmented Create / Join switch inside lobby card */
+.mode-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  background: rgba(8, 10, 14, 0.72);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  margin-bottom: 4px;
+}
+button.mode-tab {
+  min-height: 36px;
+  border-radius: 9px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+  transition: background 0.16s ease, color 0.16s ease;
+}
+button.mode-tab:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); }
+button.mode-tab.active,
+button.mode-tab.active:hover,
+button.mode-tab.active:focus,
+button.mode-tab.active:active {
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 700;
+}
+.lobby-actions.single {
+  display: grid;
+  grid-template-columns: 1fr;
+}
+.lobby-actions.single button {
+  min-height: 44px;
+  font-size: 14.5px;
+}
+.lobby-hint-line {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+  line-height: 1.4;
+}
+
+/* Cleaner empty stage action buttons */
+.empty-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+.demo-launch-btn.secondary {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--border-strong);
+  color: var(--text-soft);
+}
+.demo-launch-btn.secondary:hover {
+  background: var(--surface-3);
+  border-color: var(--accent-ring);
+  color: var(--text);
+}
+
+/* Stream Buffering Overlay */
+.buffering-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 20px;
+  text-align: center;
+  background: rgba(8, 10, 14, 0.76);
+  backdrop-filter: blur(8px);
+}
+.buffering-overlay strong { font-size: 15px; color: var(--text); }
+.buf-spinner {
+  width: 34px;
+  height: 34px;
+  border: 3px solid rgba(255, 255, 255, 0.16);
+  border-top-color: var(--accent);
+  border-radius: 999px;
+  animation: wp-spin 0.85s linear infinite;
+  margin-bottom: 4px;
+}
+@keyframes wp-spin { to { transform: rotate(360deg); } }
+
+/* Floating RPS invite banner over stage */
+.rps-toast-banner {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 14;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px 8px 16px;
+  border-radius: 999px;
+  background: rgba(14, 17, 24, 0.94);
+  border: 1px solid var(--accent);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* Stone · Paper · Scissors Card in Play Tab */
+.rps-card {
+  border-color: var(--accent-ring);
+  background: linear-gradient(180deg, rgba(245, 196, 81, 0.08), rgba(18, 21, 28, 0.6));
+}
+.rps-sub {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+  margin-bottom: 2px;
+}
+.rps-timer-pill {
+  font: 700 11.5px var(--font-mono);
+  color: var(--accent-ink);
+  background: var(--accent);
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+.rps-timer-pill.urgent {
+  background: var(--bad);
+  color: #fff;
+}
+.rps-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+  margin: 6px 0 10px;
+}
+.rps-progress-fill {
+  height: 100%;
+  width: 100%;
+  background: var(--accent);
+  border-radius: 999px;
+  transition: width 0.18s linear, background 0.2s ease;
+}
+.rps-progress-fill.urgent { background: var(--bad); }
+
+.rps-choices {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+.rps-choice-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 68px;
+  padding: 8px 4px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  transition: transform 0.12s ease, border-color 0.15s ease, background 0.15s ease;
+}
+.rps-choice-btn:hover:not(:disabled) {
+  transform: translateY(-2px);
+  border-color: var(--accent);
+  background: var(--surface-3);
+}
+.rps-choice-btn.picked {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.rps-choice-btn:disabled { opacity: 0.6; cursor: default; }
+.rps-emoji { font-size: 24px; line-height: 1.1; }
+
+.rps-picked-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 9px;
+}
+.rps-chip {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+.rps-chip.done {
+  color: var(--good);
+  border-color: rgba(45, 212, 160, 0.35);
+  background: rgba(45, 212, 160, 0.1);
+}
+
+.rps-headline {
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--accent);
+  text-align: center;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(245, 196, 81, 0.12);
+  border: 1px solid var(--accent-ring);
+  margin: 4px 0 8px;
+}
+.rps-reveal-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.rps-reveal-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+}
+.rps-reveal-row.winner {
+  border-color: var(--good);
+  background: rgba(45, 212, 160, 0.1);
+}
+.rps-reveal-choice {
+  font-weight: 700;
+  color: var(--text);
+}
+
+/* Keep Invite room name clean without code formatting */
+.invite-code-box .code-big {
+  font-family: var(--font-sans);
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  word-break: break-word;
+}
+
+/* Better readability for room badge on small screens */
+.room-badge {
+  max-width: 190px;
+}
+.room-badge .room-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 520px) {
+  .room-badge { max-width: 128px; }
+  .rps-toast-banner { max-width: 92%; white-space: normal; text-align: center; border-radius: 14px; }
+}

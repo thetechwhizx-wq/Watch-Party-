@@ -15,6 +15,7 @@ import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.CountDownTimer
 import android.os.Message
 import android.text.InputType
 import android.text.TextUtils
@@ -97,11 +98,19 @@ class MainActivity : Activity() {
     private var chatLogView: TextView? = null
 
     private var server = "https://watch-party-pw7h.onrender.com"
-    private var room = ""
+    private var room = "" // internal room ID for invite URLs/routing only
+    private var roomName = "" // user-facing room name (zero room codes!)
     private var roomPassword = ""
     private var displayName = ""
     private var favoriteUrl = ""
     private var blockRedirects = true
+    private var handRaised = false
+    private var pinnedNote = ""
+    private var rpsDialog: AlertDialog? = null
+    private var rpsTimer: CountDownTimer? = null
+    private var rpsStatusView: TextView? = null
+    private var rpsRoundId = ""
+    private var localRpsChoice = ""
     private var fullView: View? = null
     private var fullCallback: WebChromeClient.CustomViewCallback? = null
 
@@ -117,6 +126,7 @@ class MainActivity : Activity() {
         val prefs = getPreferences(MODE_PRIVATE)
         server = prefs.getString("server", "https://watch-party-pw7h.onrender.com") ?: server
         room = prefs.getString("room", "") ?: ""
+        roomName = prefs.getString("roomName", "") ?: ""
         displayName = prefs.getString("name", android.os.Build.MODEL ?: "Android") ?: "Android"
         favoriteUrl = prefs.getString("favoriteUrl", "") ?: ""
         blockRedirects = prefs.getBoolean("blockRedirects", true)
@@ -208,12 +218,12 @@ class MainActivity : Activity() {
         val backBtn = styledButton("←", surface2, textMain) {
             if (web.canGoBack()) web.goBack() else showHome()
         }
-        roomBtn = styledButton("Room", if (room.isEmpty()) accent else surface2, if (room.isEmpty()) accentInk else textMain) {
+        roomBtn = styledButton("Room", if (room.isEmpty() && roomName.isEmpty()) accent else surface2, if (room.isEmpty() && roomName.isEmpty()) accentInk else textMain) {
             askRoom()
         }
         val sendPageBtn = styledButton("Send Page", surface2, textMain) {
             val curUrl = web.url
-            if (room.isEmpty()) {
+            if (room.isEmpty() && roomName.isEmpty()) {
                 toast("Join a room first")
                 askRoom()
             } else if (!connected) {
@@ -277,11 +287,44 @@ class MainActivity : Activity() {
         setContentView(root)
 
         setupWeb()
-        if (room.isNotEmpty() && server.startsWith("http")) {
+        if ((room.isNotEmpty() || roomName.isNotEmpty()) && server.startsWith("http")) {
             connect()
         }
-        showHome()
+        if (!handleIncomingIntent(intent)) {
+            showHome()
+        }
         checkForApkUpdate(silent = true)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(incoming: Intent?): Boolean {
+        if (incoming?.action != Intent.ACTION_SEND || incoming.type != "text/plain") return false
+        val shared = incoming.getStringExtra(Intent.EXTRA_TEXT)?.trim() ?: return false
+        val urlMatch = Regex("https?://\\S+", RegexOption.IGNORE_CASE).find(shared)?.value ?: return false
+        val uri = runCatching { Uri.parse(urlMatch) }.getOrNull() ?: return false
+        val sharedRoom = uri.getQueryParameter("room")
+        if (!sharedRoom.isNullOrBlank()) {
+            server = "${uri.scheme}://${uri.authority}"
+            room = sharedRoom
+            roomName = ""
+            getPreferences(MODE_PRIVATE).edit()
+                .putString("server", server)
+                .putString("room", room)
+                .putString("roomName", "")
+                .apply()
+            connect()
+            showHome()
+            toast("Joined invite link! Tap Room to enter password if locked.")
+            return true
+        }
+        open(urlMatch)
+        toast("Opened shared link in Watch Party")
+        return true
     }
 
     private fun setupWeb() {
@@ -616,24 +659,41 @@ class MainActivity : Activity() {
         toast("Resynced with room!")
     }
 
+    private fun displayRoomLabel(): String = roomName.ifBlank { if (room.isNotBlank()) room else "" }
+
     private fun showSyncMenu() {
         val items = mutableListOf<String>()
         val actions = mutableListOf<() -> Unit>()
 
-        items.add("Join / change room")
+        items.add("Create / join room")
         actions.add { askRoom() }
+
+        items.add("Play Stone · Paper · Scissors (10s)")
+        actions.add { startRpsFromNative() }
+
+        items.add(if (handRaised) "Lower hand" else "Raise hand ✋")
+        actions.add {
+            handRaised = !handRaised
+            if (connected) send(JSONObject().put("t", "hand-raise").put("raised", handRaised).toString())
+            toast(if (handRaised) "Hand raised ✋" else "Hand lowered")
+        }
 
         items.add("Force resync video now")
         actions.add { forceResync() }
 
-        items.add("Copy invite link")
+        items.add("Share invite link")
         actions.add {
-            if (room.isEmpty()) toast("Join a room first")
+            if (room.isEmpty() && roomName.isEmpty()) toast("Join a room first")
             else {
-                val invite = "${server.removeSuffix("/")}/?room=${Uri.encode(room)}"
+                val invite = if (room.isNotEmpty()) "${server.removeSuffix("/")}/?room=${Uri.encode(room)}" else server
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("Watch Party Invite", invite))
-                toast("Invite link copied!")
+                val label = displayRoomLabel().ifBlank { "Movie Night" }
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, "Join my Watch Party \"$label\": $invite")
+                }
+                startActivity(Intent.createChooser(shareIntent, "Share Watch Party invite"))
             }
         }
 
@@ -668,8 +728,20 @@ class MainActivity : Activity() {
             }
         }
 
-        items.add("Check for APK update")
-        actions.add { checkForApkUpdate(silent = false) }
+        items.add("Watch 90s Demo Reel")
+        actions.add {
+            val url = if (room.isNotEmpty()) "${server.removeSuffix("/")}/?room=${Uri.encode(room)}" else server.removeSuffix("/")
+            open(url)
+        }
+
+        items.add("Open Full Web App (Audio Studio, Recap & Games)")
+        actions.add {
+            val url = if (room.isNotEmpty()) "${server.removeSuffix("/")}/?room=${Uri.encode(room)}" else server.removeSuffix("/")
+            open(url)
+        }
+
+        items.add("Feedback Insights")
+        actions.add { open("${server.removeSuffix("/")}/feedback") }
 
         items.add("Speakerphone boost: ${if (speakerForced) "ON (loud)" else "AUTO"}")
         actions.add {
@@ -689,15 +761,8 @@ class MainActivity : Activity() {
             toast("Ad-redirect shield ${if (blockRedirects) "enabled" else "disabled"}")
         }
 
-        items.add("Open Watch Party web app (Local MP4 / YouTube)")
-        actions.add {
-            val url = if (room.isNotEmpty()) {
-                "${server.removeSuffix("/")}/?room=${Uri.encode(room)}"
-            } else {
-                server
-            }
-            open(url)
-        }
+        items.add("Check for APK update")
+        actions.add { checkForApkUpdate(silent = false) }
 
         if (frames.isNotEmpty()) {
             frames.values.forEach { vf ->
@@ -713,8 +778,9 @@ class MainActivity : Activity() {
             }
         }
 
+        val label = displayRoomLabel()
         AlertDialog.Builder(this)
-            .setTitle(if (room.isNotEmpty()) "Room: $room" else "Watch Party Menu")
+            .setTitle(if (label.isNotEmpty()) label else "Watch Party Menu")
             .setItems(items.toTypedArray()) { _, which -> actions[which]() }
             .show()
     }
@@ -728,15 +794,16 @@ class MainActivity : Activity() {
         }
         (statusDot.background as? GradientDrawable)?.setColor(dotColor)
 
+        val label = displayRoomLabel()
         statusText.text = when {
-            room.isEmpty() -> "Not in a room — tap Room to start"
-            !connected -> "Connecting to $room…"
-            active != null -> "Synced • ${active.host} (${fmtDur(active.seconds)}) • $peerCount online"
-            else -> "Room $room ($peerCount online) • Press play on a video"
+            label.isEmpty() -> "No room yet — tap Room to start"
+            !connected -> "Connecting to $label…"
+            active != null -> "Synced • ${active.host} (${fmtDur(active.seconds)}) • $peerCount live"
+            else -> "$label ($peerCount live) • Press play on a video"
         }
 
         chatBtn.text = if (unreadChat > 0) "Chat ($unreadChat)" else "Chat"
-        roomBtn.text = if (room.isNotEmpty()) room.take(7) else "Room"
+        roomBtn.text = if (label.isNotEmpty()) label.take(8) else "Room"
     }
 
     private fun showLoadError(failedUrl: String, host: String, desc: String) {
@@ -770,9 +837,10 @@ class MainActivity : Activity() {
     }
 
     private fun showHome() {
-        val roomLabel = TextUtils.htmlEncode(if (room.isNotEmpty()) room else "Not joined")
+        val label = displayRoomLabel()
+        val roomLabel = TextUtils.htmlEncode(if (label.isNotEmpty()) label else "Not in a room")
         val roomStateColor = when {
-            room.isEmpty() -> "#98a2b7"
+            label.isEmpty() -> "#98a2b7"
             connected -> "#2dd4a0"
             else -> "#f59e0b"
         }
@@ -785,11 +853,12 @@ class MainActivity : Activity() {
         val localUrl = TextUtils.htmlEncode("$baseWeb${sep}mode=local")
         val streamUrl = TextUtils.htmlEncode("$baseWeb${sep}mode=stream")
         val linkUrl = TextUtils.htmlEncode("$baseWeb${sep}mode=link")
+        val feedbackUrl = TextUtils.htmlEncode("${server.removeSuffix("/")}/feedback")
         val siteTarget = if (favoriteUrl.startsWith("http")) favoriteUrl else "https://www.google.com/search?q=cinejoy"
         val siteSub = if (favoriteUrl.startsWith("http")) {
             runCatching { Uri.parse(favoriteUrl).host ?: "Saved site" }.getOrDefault("Saved site")
         } else {
-            "Search or type URL"
+            "Search or enter site URL"
         }
         val safeSite = TextUtils.htmlEncode(siteTarget)
         val safeSiteSub = TextUtils.htmlEncode(siteSub)
@@ -798,43 +867,62 @@ class MainActivity : Activity() {
             <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
             <style>
               *{box-sizing:border-box}
-              body{margin:0;padding:18px 14px;font:14px/1.4 system-ui,sans-serif;background:#0b0d12;color:#f4f6fa}
-              .head{display:flex;align-items:center;justify-content:space-between;margin-bottom:16px}
-              .brand{display:flex;align-items:center;gap:8px;font-size:19px;font-weight:800}
-              .mark{width:24px;height:24px;border-radius:6px;background:#f5c451;color:#101319;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:900}
-              .pill{padding:3px 9px;border-radius:99px;background:#181c26;border:1px solid #2a3142;color:$roomStateColor;font-size:11px;font-weight:700}
-              .grid{display:grid;grid-template-columns:1fr;gap:10px}
-              .card{display:flex;align-items:center;gap:12px;text-decoration:none;color:#f4f6fa;background:#12151c;border:1px solid #2a3142;border-radius:14px;padding:14px}
-              .card.featured{border-color:rgba(245,196,81,0.5);background:rgba(245,196,81,0.08)}
-              .ico{width:40px;height:40px;border-radius:10px;background:#232838;display:flex;align-items:center;justify-content:center;font-size:20px;flex:none}
+              body{margin:0;padding:18px 14px 24px;font:14px/1.45 -apple-system,system-ui,sans-serif;background:radial-gradient(circle at 80% 0%,rgba(245,196,81,0.14),transparent 46%),#080a0e;color:#f4f6fa;min-height:100vh}
+              .head{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;gap:8px}
+              .brand{display:flex;align-items:center;gap:8px;font-size:19px;font-weight:800;letter-spacing:-0.02em}
+              .mark{width:26px;height:26px;border-radius:7px;background:#f5c451;color:#101319;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:900}
+              .ver{font-size:10px;padding:2px 6px;border-radius:6px;background:rgba(245,196,81,0.14);color:#f5c451;font-family:ui-monospace,monospace;font-weight:700}
+              .pill{padding:4px 10px;border-radius:99px;background:#141821;border:1px solid #2a3142;color:$roomStateColor;font-size:11px;font-weight:700;max-width:46%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+              .hero{margin:4px 0 14px}
+              .hero h1{margin:0 0 4px;font-size:21px;font-weight:800;letter-spacing:-0.02em}
+              .hero p{margin:0;font-size:12.5px;color:#98a2b7}
+              .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+              .card{display:flex;flex-direction:column;gap:8px;text-decoration:none;color:#f4f6fa;background:#12151c;border:1px solid #242b3b;border-radius:14px;padding:13px}
+              .card.featured{grid-column:1 / -1;flex-direction:row;align-items:center;border-color:rgba(245,196,81,0.52);background:linear-gradient(135deg,rgba(245,196,81,0.14),rgba(18,21,28,0.94))}
+              .ico{width:38px;height:38px;border-radius:10px;background:#1e2433;display:flex;align-items:center;justify-content:center;font-size:18px;flex:none}
               .card.featured .ico{background:#f5c451;color:#101319}
-              .txt strong{display:block;font-size:15px}
-              .txt span{display:block;font-size:12px;color:#98a2b7;margin-top:2px}
-              .tip{margin:14px 2px 0;font-size:12px;color:#98a2b7;text-align:center}
+              .txt strong{display:block;font-size:13.5px;font-weight:700}
+              .txt span{display:block;font-size:11.5px;color:#98a2b7;margin-top:2px}
+              .quick{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px}
+              .qbtn{display:block;text-align:center;text-decoration:none;padding:10px 8px;border-radius:10px;background:#141821;border:1px solid #2a3142;color:#f4f6fa;font-size:12px;font-weight:600}
+              .tip{margin:14px 4px 0;font-size:12px;color:#8c96ab;text-align:center;line-height:1.5}
+              .tip b{color:#f5c451}
             </style></head><body>
               <div class="head">
-                <div class="brand"><span class="mark">▶</span>Watch Party</div>
+                <div class="brand"><span class="mark">▶</span>Watch Party<span class="ver">3.0</span></div>
                 <span class="pill">$roomLabel</span>
+              </div>
+              <div class="hero">
+                <h1>What are we watching?</h1>
+                <p>No room codes needed — join with the same room name &amp; password.</p>
               </div>
               <div class="grid">
                 <a class="card featured" href="$localUrl">
                   <div class="ico">🎬</div>
-                  <div class="txt"><strong>Both Have the File</strong><span>Best 4K quality · Zero buffer + voice</span></div>
+                  <div class="txt"><strong>Both Have the File</strong><span>Best 4K quality · Zero buffering + voice studio</span></div>
                 </a>
                 <a class="card" href="$streamUrl">
                   <div class="ico">📡</div>
-                  <div class="txt"><strong>Stream to Friend</strong><span>Only you need the file downloaded</span></div>
+                  <div class="txt"><strong>Stream to Friend</strong><span>Only you need the file</span></div>
                 </a>
                 <a class="card" href="$linkUrl">
                   <div class="ico">▶</div>
-                  <div class="txt"><strong>YouTube / Link</strong><span>Paste URL · Auto ad-pause</span></div>
+                  <div class="txt"><strong>YouTube &amp; Links</strong><span>Paste URL · Auto ad-pause</span></div>
                 </a>
                 <a class="card" href="$safeSite">
                   <div class="ico">📺</div>
-                  <div class="txt"><strong>Cinejoy / Sites</strong><span>$safeSiteSub · tap Send Page</span></div>
+                  <div class="txt"><strong>Streaming Sites</strong><span>$safeSiteSub</span></div>
+                </a>
+                <a class="card" href="${TextUtils.htmlEncode(baseWeb)}">
+                  <div class="ico">✨</div>
+                  <div class="txt"><strong>Demo &amp; Full App</strong><span>Recap, Bingo &amp; Audio EQ</span></div>
                 </a>
               </div>
-              <p class="tip">Tap <b>Room</b> below on both phones to join the same code.<br>On any site, tap the status bar → <b>Save Favorite</b> or <b>Speakerphone boost</b>.</p>
+              <div class="quick">
+                <a class="qbtn" href="${TextUtils.htmlEncode(baseWeb)}">🎙 Voice Studio</a>
+                <a class="qbtn" href="$feedbackUrl">★ Send Feedback</a>
+              </div>
+              <p class="tip">Tap <b>Room</b> below to enter your Room Name &amp; Password.<br>Tap the status bar → <b>Menu</b> for <b>Stone · Paper · Scissors (10s)</b>, <b>Raise Hand</b>, &amp; <b>Wi-Fi LAN share</b>.</p>
             </body></html>
         """.trimIndent()
         web.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
@@ -856,9 +944,10 @@ class MainActivity : Activity() {
 
     private fun askRoom() {
         val prefs = getPreferences(MODE_PRIVATE)
+        var pendingInviteId = room
 
         val inviteInput = EditText(this).apply {
-            hint = "Optional: paste full invite link"
+            hint = "Optional: paste friend's invite link"
             setSingleLine()
         }
         val nameInput = EditText(this).apply {
@@ -866,21 +955,21 @@ class MainActivity : Activity() {
             setSingleLine()
             setText(displayName)
         }
-        val serverInput = EditText(this).apply {
-            hint = "Server (https://...)"
+        val roomNameInput = EditText(this).apply {
+            hint = "Room name (e.g. Friday Movie Night)"
             setSingleLine()
-            setText(server)
-        }
-        val roomInput = EditText(this).apply {
-            hint = "Room code (e.g. movie1)"
-            setSingleLine()
-            setText(room)
+            setText(roomName)
         }
         val pwdInput = EditText(this).apply {
-            hint = "Room password (optional)"
+            hint = "Password (optional)"
             setSingleLine()
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             setText(roomPassword)
+        }
+        val serverInput = EditText(this).apply {
+            hint = "Server URL (https://...)"
+            setSingleLine()
+            setText(server)
         }
 
         // Auto-parse invite link if user pastes one into the top box
@@ -894,9 +983,18 @@ class MainActivity : Activity() {
                     if (u.scheme == "http" || u.scheme == "https") {
                         val origin = "${u.scheme}://${u.authority}"
                         serverInput.setText(origin)
-                        u.getQueryParameter("room")?.let { if (it.isNotEmpty()) roomInput.setText(it) }
+                        u.getQueryParameter("room")?.let { if (it.isNotEmpty()) pendingInviteId = it }
                     }
                 }
+            }
+        })
+
+        // Typing a new room name clears stale invite ID so routing uses Room Name + Password
+        roomNameInput.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                if (inviteInput.text.isNullOrBlank()) pendingInviteId = ""
             }
         })
 
@@ -905,35 +1003,40 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(8), dp(20), dp(4))
             addView(inviteInput)
             addView(nameInput)
-            addView(serverInput)
-            addView(roomInput)
+            addView(roomNameInput)
             addView(pwdInput)
+            addView(serverInput)
+        }
+
+        val submit = { action: String ->
+            server = serverInput.text.toString().trim().removeSuffix("/")
+            roomName = roomNameInput.text.toString().trim().ifEmpty { "Movie Night" }
+            room = if (action == "create") "" else pendingInviteId
+            roomPassword = pwdInput.text.toString()
+            displayName = nameInput.text.toString().trim().ifEmpty { "Android" }
+
+            prefs.edit()
+                .putString("server", server)
+                .putString("room", room)
+                .putString("roomName", roomName)
+                .putString("name", displayName)
+                .apply()
+
+            cancelRetry()
+            lastState = null
+            connected = false
+            socket?.cancel()
+            socket = null
+            updateStatusBar()
+            connect(action)
+            if (web.url?.startsWith("data:") == true) showHome()
         }
 
         AlertDialog.Builder(this)
-            .setTitle("Join Watch Party Room")
+            .setTitle("Watch Party Room")
             .setView(box)
-            .setPositiveButton("Join") { _, _ ->
-                server = serverInput.text.toString().trim().removeSuffix("/")
-                room = roomInput.text.toString().trim()
-                roomPassword = pwdInput.text.toString()
-                displayName = nameInput.text.toString().trim().ifEmpty { "Android" }
-
-                prefs.edit()
-                    .putString("server", server)
-                    .putString("room", room)
-                    .putString("name", displayName)
-                    .apply()
-
-                cancelRetry()
-                lastState = null
-                connected = false
-                socket?.cancel()
-                socket = null
-                updateStatusBar()
-                connect()
-                if (web.url?.startsWith("data:") == true) showHome()
-            }
+            .setPositiveButton("Join") { _, _ -> submit("auto") }
+            .setNeutralButton("Create New") { _, _ -> submit("create") }
             .setNegativeButton("Cancel", null)
             .show()
     }
@@ -942,8 +1045,12 @@ class MainActivity : Activity() {
         unreadChat = 0
         updateStatusBar()
 
+        val logText = buildString {
+            if (pinnedNote.isNotBlank()) append("📌 Pinned: $pinnedNote\n\n")
+            append(if (chatHistory.isEmpty()) "No messages yet. Try /roll, /flip, /rps, or tap an emoji!" else chatHistory.joinToString("\n"))
+        }
         val logView = TextView(this).apply {
-            text = if (chatHistory.isEmpty()) "No messages yet." else chatHistory.joinToString("\n")
+            text = logText
             textSize = 14f
             setPadding(dp(12), dp(8), dp(12), dp(8))
         }
@@ -952,18 +1059,54 @@ class MainActivity : Activity() {
         val scroll = ScrollView(this).apply {
             addView(logView)
         }
+
+        // Quick reaction bursts + RPS + Raise hand row
+        val reactRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(4), dp(8), dp(2))
+            for (em in listOf("😂", "❤️", "🔥", "👏")) {
+                val b = styledButton(em, surface2, textMain) {
+                    if (connected) {
+                        send(JSONObject().put("t", "reaction-burst").put("emoji", em).toString())
+                        toast("Sent $em")
+                    } else toast("Join a room first")
+                }
+                addView(b, LinearLayout.LayoutParams(0, dp(34), 1f).apply { marginEnd = dp(4) })
+            }
+            val rpsBtn = styledButton("RPS", accent, accentInk) {
+                chatDialog?.dismiss()
+                startRpsFromNative()
+            }
+            addView(rpsBtn, LinearLayout.LayoutParams(0, dp(34), 1.2f))
+        }
+
         val input = EditText(this).apply {
-            hint = "Write a message…"
+            hint = "Message or /roll /flip /shrug /rps"
             setSingleLine()
         }
         val sendBtn = styledButton("Send", accent, accentInk) {
             val txt = input.text.toString().trim()
-            if (txt.isNotEmpty()) {
-                if (!connected) toast("Not connected to a room")
-                else {
-                    send(JSONObject().put("t", "chat").put("text", txt).toString())
-                    input.setText("")
+            if (txt.isEmpty()) return@styledButton
+            input.setText("")
+            when {
+                txt.equals("/rps", ignoreCase = true) -> {
+                    chatDialog?.dismiss()
+                    startRpsFromNative()
                 }
+                txt.equals("/hand", ignoreCase = true) -> {
+                    handRaised = !handRaised
+                    if (connected) send(JSONObject().put("t", "hand-raise").put("raised", handRaised).toString())
+                    toast(if (handRaised) "Hand raised ✋" else "Hand lowered")
+                }
+                txt.equals("/shrug", ignoreCase = true) -> sendChatOrLocal("¯\\_(ツ)_/¯")
+                txt.equals("/flip", ignoreCase = true) -> sendChatOrLocal("flipped a coin → ${if (Math.random() < 0.5) "Heads" else "Tails"}")
+                txt.startsWith("/roll", ignoreCase = true) -> {
+                    val sides = txt.substringAfter(" ", "6").toIntOrNull()?.coerceIn(2, 1000) ?: 6
+                    val n = 1 + (Math.random() * sides).toInt()
+                    sendChatOrLocal("rolled a d$sides → $n")
+                }
+                else -> sendChatOrLocal(txt)
             }
         }
         val inputRow = LinearLayout(this).apply {
@@ -976,12 +1119,14 @@ class MainActivity : Activity() {
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(scroll, LinearLayout.LayoutParams(-1, dp(240)))
+            addView(scroll, LinearLayout.LayoutParams(-1, dp(220)))
+            addView(reactRow)
             addView(inputRow)
         }
 
+        val label = displayRoomLabel()
         chatDialog = AlertDialog.Builder(this)
-            .setTitle(if (room.isNotEmpty()) "Chat • $room" else "Chat")
+            .setTitle(if (label.isNotEmpty()) "Chat • $label" else "Chat")
             .setView(container)
             .setPositiveButton("Close") { _, _ ->
                 chatDialog = null
@@ -994,14 +1139,23 @@ class MainActivity : Activity() {
             .show()
     }
 
+    private fun sendChatOrLocal(txt: String) {
+        if (!connected) {
+            appendChat("$displayName: $txt")
+            toast("Not connected to a room")
+        } else {
+            send(JSONObject().put("t", "chat").put("text", txt).toString())
+        }
+    }
+
     private fun cancelRetry() {
         pendingRetry?.let { web.removeCallbacks(it) }
         pendingRetry = null
     }
 
-    private fun connect() {
+    private fun connect(joinAction: String = "auto") {
         cancelRetry()
-        if (room.isEmpty() || (!server.startsWith("https://") && !server.startsWith("http://") && !server.startsWith("wss://") && !server.startsWith("ws://"))) {
+        if ((room.isEmpty() && roomName.isEmpty()) || (!server.startsWith("https://") && !server.startsWith("http://") && !server.startsWith("wss://") && !server.startsWith("ws://"))) {
             updateStatusBar()
             return
         }
@@ -1018,7 +1172,8 @@ class MainActivity : Activity() {
             return
         }
 
-        statusText.text = "Connecting to $room…"
+        val label = displayRoomLabel().ifBlank { "room" }
+        statusText.text = "Connecting to $label…"
 
         socket = client.newWebSocket(
             request,
@@ -1029,10 +1184,13 @@ class MainActivity : Activity() {
                         JSONObject()
                             .put("t", "join")
                             .put("room", room)
+                            .put("roomName", roomName)
+                            .put("action", if (room.isNotEmpty()) "auto" else joinAction)
                             .put("name", displayName)
                             .put("kind", "android")
                             .put("clientId", clientId)
                             .put("password", roomPassword)
+                            .put("initialPassword", if (joinAction == "create") roomPassword else "")
                             .toString()
                     )
                     broadcastActiveFrame()
@@ -1067,17 +1225,36 @@ class MainActivity : Activity() {
 
         when (m.optString("t")) {
             "welcome" -> {
+                m.optString("room").takeIf { it.isNotBlank() }?.let {
+                    room = it
+                    getPreferences(MODE_PRIVATE).edit().putString("room", it).apply()
+                }
+                m.optJSONObject("settings")?.optString("title")?.takeIf { it.isNotBlank() }?.let {
+                    roomName = it
+                    getPreferences(MODE_PRIVATE).edit().putString("roomName", it).apply()
+                }
+                m.optJSONObject("pinnedMsg")?.let { pin ->
+                    pinnedNote = "${pin.optString("name")}: ${pin.optString("text")}"
+                }
                 m.optJSONArray("peers")?.let { peerCount = it.length() }
                 m.optJSONObject("state")?.let {
                     val stateJson = it.toString()
                     lastState = stateJson
                     forwardToActive(stateJson)
                 }
+                m.optJSONObject("rps")?.let { rps ->
+                    if (rps.optString("status") == "picking") showRpsPickingDialog(rps)
+                }
                 updateStatusBar()
+                if (web.url?.startsWith("data:") == true) showHome()
             }
 
             "peers" -> {
                 m.optJSONArray("peers")?.let { peerCount = it.length() }
+                m.optJSONObject("settings")?.optString("title")?.takeIf { it.isNotBlank() }?.let {
+                    roomName = it
+                    getPreferences(MODE_PRIVATE).edit().putString("roomName", it).apply()
+                }
                 updateStatusBar()
             }
 
@@ -1091,6 +1268,43 @@ class MainActivity : Activity() {
                     if (sender != "•") toast(line)
                 }
                 updateStatusBar()
+            }
+
+            "msg-pin" -> {
+                val pin = m.optJSONObject("pin")
+                pinnedNote = if (pin != null) "${pin.optString("name")}: ${pin.optString("text")}" else ""
+            }
+
+            "reaction-burst" -> {
+                val em = m.optString("emoji", "🔥")
+                val who = m.optString("name", "Friend")
+                toast("$who $em")
+            }
+
+            "intermission" -> {
+                val mins = m.optInt("minutes", 0)
+                val by = m.optString("byName", "Friend")
+                toast(if (mins > 0) "Snack Break ($mins min) by $by" else "Snack Break ended — resume!")
+            }
+
+            "sfx" -> {
+                val sfx = m.optString("name", "")
+                val by = m.optString("byName", "Friend")
+                if (sfx.isNotBlank()) toast("$by played $sfx")
+            }
+
+            "rps" -> {
+                m.optJSONObject("rps")?.let { rps ->
+                    if (rps.optString("status") == "picking") {
+                        showRpsPickingDialog(rps)
+                    }
+                }
+            }
+
+            "rps-result" -> {
+                m.optJSONObject("rps")?.let { rps ->
+                    showRpsResultDialog(rps)
+                }
             }
 
             "video" -> {
@@ -1126,6 +1340,7 @@ class MainActivity : Activity() {
             "kicked" -> {
                 toast("Removed from room by ${m.optString("byName", "host")}")
                 room = ""
+                roomName = ""
                 connected = false
                 cancelRetry()
                 socket?.cancel()
@@ -1139,6 +1354,174 @@ class MainActivity : Activity() {
 
             "pong" -> forwardToActive(text)
         }
+    }
+
+    private fun startRpsFromNative() {
+        if (connected && peerCount >= 2) {
+            send(JSONObject().put("t", "rps-start").toString())
+        } else {
+            // Solo/offline preview against House Bot so anyone can play right away!
+            val now = System.currentTimeMillis()
+            val fake = JSONObject()
+                .put("id", "local-$now")
+                .put("status", "picking")
+                .put("startedBy", displayName)
+                .put("endsAt", now + 10000L)
+                .put("isLocal", true)
+                .put("pickedNames", org.json.JSONArray().put("House Bot"))
+            showRpsPickingDialog(fake)
+        }
+    }
+
+    private fun rpsEmoji(choice: String): String = when (choice) {
+        "stone" -> "✊ Stone"
+        "paper" -> "✋ Paper"
+        "scissors" -> "✌️ Scissors"
+        else -> "—"
+    }
+
+    private fun rpsBeats(a: String, b: String): Boolean =
+        (a == "stone" && b == "scissors") ||
+            (a == "scissors" && b == "paper") ||
+            (a == "paper" && b == "stone")
+
+    private fun showRpsPickingDialog(rps: JSONObject) {
+        val roundId = rps.optString("id")
+        val isLocal = rps.optBoolean("isLocal", false)
+        val pickedArr = rps.optJSONArray("pickedNames")
+        val pickedLabel = if (pickedArr != null && pickedArr.length() > 0) {
+            val names = (0 until pickedArr.length()).map { pickedArr.getString(it) }
+            "Picked: ${names.joinToString(", ")}"
+        } else {
+            "Waiting for picks…"
+        }
+
+        // If this round dialog is already open, just update picked status text cleanly.
+        if (roundId == rpsRoundId && rpsDialog?.isShowing == true) {
+            rpsStatusView?.text = pickedLabel
+            return
+        }
+
+        rpsRoundId = roundId
+        localRpsChoice = ""
+        rpsTimer?.cancel()
+        rpsDialog?.dismiss()
+
+        val timerView = TextView(this).apply {
+            text = "10s left"
+            setTextColor(accent)
+            textSize = 20f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, dp(6))
+        }
+        val statusView = TextView(this).apply {
+            text = pickedLabel
+            setTextColor(textMuted)
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(10))
+        }
+        rpsStatusView = statusView
+
+        val resolveLocal = {
+            rpsTimer?.cancel()
+            val opts = listOf("stone", "paper", "scissors")
+            val botChoice = opts[(Math.random() * opts.size).toInt()]
+            val picks = org.json.JSONArray()
+            if (localRpsChoice.isNotEmpty()) {
+                picks.put(JSONObject().put("name", displayName).put("choice", localRpsChoice))
+            }
+            picks.put(JSONObject().put("name", "House Bot").put("choice", botChoice))
+            val headline = when {
+                localRpsChoice.isEmpty() -> "House Bot wins — time ran out!"
+                localRpsChoice == botChoice -> "It's a draw! Rematch?"
+                rpsBeats(localRpsChoice, botChoice) -> "$displayName wins — you get to decide!"
+                else -> "House Bot wins — try again!"
+            }
+            val result = JSONObject()
+                .put("headline", headline)
+                .put("picks", picks)
+            showRpsResultDialog(result)
+        }
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(4), dp(4), dp(4), dp(8))
+            for ((key, label) in listOf("stone" to "✊ Stone", "paper" to "✋ Paper", "scissors" to "✌️ Scissors")) {
+                val b = styledButton(label, surface2, textMain) {
+                    localRpsChoice = key
+                    toast("Locked in $label!")
+                    if (isLocal) {
+                        resolveLocal()
+                    } else {
+                        send(JSONObject().put("t", "rps-pick").put("choice", key).toString())
+                        statusView.text = "You picked $label! Waiting for others…"
+                    }
+                }
+                addView(b, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(4) })
+            }
+        }
+
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            addView(timerView)
+            addView(statusView)
+            addView(btnRow)
+        }
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Stone · Paper · Scissors (10s)")
+            .setView(body)
+            .setNegativeButton("Close") { _, _ -> rpsTimer?.cancel() }
+            .setOnDismissListener {
+                if (rpsRoundId == roundId) {
+                    rpsTimer?.cancel()
+                    rpsStatusView = null
+                }
+            }
+            .show()
+        rpsDialog = dlg
+
+        val remainingMs = (rps.optLong("endsAt", System.currentTimeMillis() + 10000L) - System.currentTimeMillis()).coerceIn(1000L, 10500L)
+        rpsTimer = object : CountDownTimer(remainingMs, 250L) {
+            override fun onTick(ms: Long) {
+                val sec = ((ms + 999L) / 1000L).toInt()
+                timerView.text = "${sec}s left"
+                timerView.setTextColor(if (sec <= 3) bad else accent)
+            }
+            override fun onFinish() {
+                timerView.text = "Time's up!"
+                if (isLocal) resolveLocal()
+            }
+        }.start()
+    }
+
+    private fun showRpsResultDialog(rps: JSONObject) {
+        rpsTimer?.cancel()
+        rpsDialog?.dismiss()
+        rpsRoundId = ""
+        val headline = rps.optString("headline", "Round complete!")
+        val picksArr = rps.optJSONArray("picks")
+        val details = buildString {
+            append(headline)
+            if (picksArr != null && picksArr.length() > 0) {
+                append("\n\n")
+                for (i in 0 until picksArr.length()) {
+                    val p = picksArr.optJSONObject(i) ?: continue
+                    append("• ${p.optString("name")}: ${rpsEmoji(p.optString("choice"))}\n")
+                }
+            }
+        }
+        appendChat("• Stone · Paper · Scissors: $headline")
+        rpsDialog = AlertDialog.Builder(this)
+            .setTitle("Who Gets to Decide?")
+            .setMessage(details.trim())
+            .setPositiveButton("Play Again") { _, _ -> startRpsFromNative() }
+            .setNegativeButton("Done", null)
+            .show()
     }
 
     private fun forwardToActive(text: String) {
@@ -1351,6 +1734,8 @@ class MainActivity : Activity() {
         pendingMicRequest?.deny()
         pendingMicRequest = null
         lanServer.stop()
+        rpsTimer?.cancel()
+        rpsDialog?.dismiss()
         chatDialog?.dismiss()
         val ws = socket
         socket = null

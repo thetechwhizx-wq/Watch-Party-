@@ -156,6 +156,9 @@ function testWebIntegrity() {
   const referencedIds = [...new Set([...js.matchAll(/\$\('([^']+)'\)/g)].map(m => m[1]))];
   const missing = referencedIds.filter(id => !htmlIds.has(id));
   assert.deepStrictEqual(missing, [], `web/app.js references missing HTML IDs: ${missing.join(', ')}`);
+  for (const removed of ['genCodeBtn', 'copyCodeBtn', 'inviteCodeBig']) {
+    assert.ok(!htmlIds.has(removed), `Removed room-code ID "${removed}" must not appear in web/index.html`);
+  }
 
   // Subtitle edge cases
   const srtToVtt = raw => {
@@ -167,7 +170,7 @@ function testWebIntegrity() {
   const vtt = srtToVtt('\uFEFF1\r\n0:01:02,345 --> 0:01:05,000\r\nHello\r\n');
   assert.ok(vtt.startsWith('WEBVTT\n\n'));
   assert.ok(vtt.includes('00:01:02.345 --> 00:01:05.000'));
-  console.log(`PASS: web DOM ID integrity (${referencedIds.length} IDs checked) + subtitle checks`);
+  console.log(`PASS: web DOM ID integrity (${referencedIds.length} IDs checked) + zero room-code UI + subtitle checks`);
 }
 
 async function testServer() {
@@ -189,10 +192,10 @@ async function testServer() {
       child.on('exit', code => { clearTimeout(timer); reject(new Error(`Server exited early (${code}): ${stderrBuf}`)); });
     });
 
-    // HTTP & static routes (v2.0 assets included)
+    // HTTP & static routes (v3.0 assets included)
     const health = await httpGet(port, '/health');
     assert.strictEqual(health.status, 200);
-    assert.strictEqual(JSON.parse(health.body).version, '2.3.0');
+    assert.strictEqual(JSON.parse(health.body).version, '3.0.0');
 
     const iceRes = await httpGet(port, '/api/ice');
     assert.strictEqual(iceRes.status, 200);

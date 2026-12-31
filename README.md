@@ -1,31 +1,37 @@
-# Watch Party (v2.3)
+# Watch Party (v3.0)
 
-Watch movies, TV shows, YouTube, and streaming sites together in tight sync — transformed into a boutique cinema screening room with custom player controls, reaction heatmaps, scene bookmarks, an instant built-in Demo Reel, live public rooms, studio audio spectrum visualization, searchable subtitles, QR invites, and a tester feedback insights dashboard.
+Watch movies, TV shows, YouTube, and streaming sites together in tight sync — transformed into a boutique cinema screening room across **Web**, **Chrome Extension**, and **Android APK** with zero room codes, smooth adaptive WebRTC streaming, a live 10-second **Stone · Paper · Scissors** movie decider, custom player controls, reaction heatmaps, scene bookmarks, an instant built-in Demo Reel, studio audio spectrum visualization, QR invites, and a tester feedback insights dashboard.
 
-## What changed since v0.9
+## What changed in v3.0
 
-- **Boutique Cinema UI & Lobby (`/`):** Full-bleed atmospheric screening room hero artwork, live room preview before joining (`GET /api/room/:code`), visual 5×2 emoji avatar picker popover, memorable room codes (`amber-owl-42`), **4 selectable theater themes** (*Obsidian*, *Velvet*, *Midnight*, *35mm Sepia*), and **Happening Now** live public rooms directory (`GET /api/rooms`, opt-in only for open non-password rooms).
-- **Zero-Scroll `100dvh` Theater Shell:** Single-line sticky topbar with clickable **Sync Health Popover** (RTT, clock offset, drift, mode, force re-sync) and `⋯` More menu; video stage, unified playback/voice dock, and a **persistent 4-tab right rail** (*Chat*, *Up Next*, *Play*, *People*).
-- **Centered Empty-Stage Chooser + 90s Built-in Demo Reel:** All 4 screening choices live right inside the stage on join alongside a 1-click **Built-in Demo Reel** (*Midnight Projection*, HTML5 Canvas + ambient Web Audio chords) with full offline fallbacks for bookmarks, heatmap spikes, soundboard, bingo, and intermissions.
-- **Custom Cinema Player Controls:** Crisp cross-platform SVG controls with seek bar hover preview, **reaction heatmap spikes**, **scene bookmark pins**, **Skip Intro (+85s / `S`)**, playback speed (`0.5×–2×`), **Picture & Fit tuning** (brightness, contrast, saturation, warmth, contain/cover, plus **21:9 CinemaScope & 4:3 Classic frame masks**), smooth radial **Ambilight glow**, PNG snapshots, and PiP.
-- **Chat 2.0 + Slash Commands:** Unique message IDs, accurate `isMine` via `clientId`, hover action bar (emoji reactions, reply threads, pin message), inline `||spoiler||` blur-to-reveal, live **typing indicator**, clickable timestamp chips, **Chat Filter** (*All / Messages / Polls / Timestamps*), polls with **close/winner state**, blurred predictions, and **12 slash commands** with autocomplete popup (`/help`, `/shrug`, `/roll`, `/flip`, `/me`, `/time`, `/ready`, `/hand`, `/skip`, `/break`, `/theme`, `/clear`).
-- **Up Next 2.0, Subtitle Search & Watch History:** SSRF-safe YouTube/Vimeo metadata lookup (`GET /api/oembed`), queue **reorder (`↑`/`↓`)**, **play directly**, **clear**, synced **Scene Moments / Bookmarks**, **Shared Watchlist** with 1-click **Poll room** button, **searchable subtitle cue browser** (click any quote to jump straight there!), and **Continue Watching** history shelf with progress bars.
-- **People, Voice Studio & Visualizer:** Raise/lower hand (`H` key / button) with glowing amber badge, custom status chips, Host transfer crown, `Host locked` indicator pill for guests, **Live Audio Spectrum Visualizer** canvas inside the Audio Studio modal, custom dark pill toggles, **Copy Diagnostics Report**, and **Voice FX** (incl. *Sci-Fi Robot* ring-modulator).
-- **Movie Night Extras & Recap PNG:** 3×3 Trope Bingo with **3 genre packs** (*Action*, *Horror*, *Rom-Com*), 6-cue synthesized Web Audio soundboard (`Dun-dun`, `Rimshot`, `Pop!`, `Cheer`, `Clap`, `Buzzer`), Snack Break timer, `Night #N` streak counter, and crisp exportable **Night Recap PNG card**.
-- **QR Invites, Feedback Insights & PWA Share Target:** Zero-dependency SVG QR code modal (`web/qr.js`, works offline on LAN), `?` Keyboard Shortcuts cheatsheet, in-app **Feedback modal** (`POST /api/feedback`), standalone **Feedback Insights Dashboard** (`/feedback` with stats, category breakdown, search/filter, and **CSV export**, secured by `FEEDBACK_TOKEN` or localhost-only), and Android **PWA `share_target`** (`Share → Watch Party`).
-- **Chrome Extension v2.1 & Shared Sync Engine:** Floating shadow-DOM pill upgraded with quick emoji reactions (`😂 🔥 ❤️`) and `Alt+Shift+S` instant re-sync; `extension/sync.js` now exposes `getDiagnostics()`.
-- **Security & Persistence:** Salted `scrypt` password hashing with `crypto.timingSafeEqual`, full room state persistence (title, theme, `isPublic`, password hash, lock settings, bingo, bookmarks, pins, stats), per-action rate limits, and reconnect state preservation.
+- **Zero Room Codes — Room Name + Password:** Removed exposed room code inputs, generators, and copy-code clutter across the **Web app**, **Chrome extension**, and **Android APK**. Create or join rooms with a simple **Room Name + Password** (with automatic disambiguation when two rooms share a name, invite-link routing under the hood, and rate-limited join attempts).
+- **Clearer, Effortless UI/UX Redesign:** New **Create Room | Join Room** segmented switch in the lobby with plain-language labels, unambiguous placeholders, and a public listing toggle; cleaner topbar showing only the Room Name; clear `Time` label in chat; and quick **Who picks? (10s)** + **Watch 90s Demo Reel** buttons right inside the empty stage.
+- **Stream Buffering Fix (WebRTC + LAN):**
+  - Host `captureStream(30)` (24fps on mobile) and screen share capped at 30fps so 60fps/4K files don't choke the encoder.
+  - Per-sender `maxFramerate`, `priority: 'high'`, `networkPriority: 'high'`, audio bitrate cap, and safe SDP `b=AS:` / `x-google-start-bitrate` bandwidth tuning.
+  - Viewer `iceCandidatePoolSize: 4`, adaptive `jitterBufferTarget` (750ms → 1500ms on Wi-Fi hiccups, recovers back down when clean), `disableRemotePlayback`, and a clean **Buffering overlay** with **Retry Connection** and hint to use *Both Have the File*.
+  - Bidirectional host quality recovery (steps down promptly on congestion/CPU limits and recovers smoothly after sustained healthy ticks) + relay warning toast + host background-tab warning.
+  - Android `LanFileServer.kt` tuned with `TCP_NODELAY`, `256 KB` send buffer, `128 KB` read/write buffer, and `Cache-Control: no-store`.
+- **Stone · Paper · Scissors (10s Decider):** Server-authoritative 10-second countdown game (`rps-start`, `rps-pick`, `rps`, `rps-result`) with **secret picks until reveal**, early reveal when all connected players lock in, 2-player and N-player win/draw logic, dramatic reveal + confetti + cheer SFX announcing **`"[Winner] wins — they get to decide!"`**, floating room-wide banner when started from another tab, `/rps` slash command, and offline **vs House Bot** practice mode.
+- **Full Android APK v3.0 Parity (`versionCode = 30`, `versionName = "3.0"`):** Redesigned cinema home screen, **Room Name + Password** dialog, native **10s Stone · Paper · Scissors** dialog (`CountDownTimer`), incoming **`ACTION_SEND` share target** (share YouTube/invite links straight into the APK!), native **Raise Hand**, **Quick Emoji Reactions**, slash commands (`/roll`, `/flip`, `/shrug`, `/rps`, `/hand`), Android **Share Invite Sheet**, **Demo Reel**, and **Feedback Insights** shortcuts.
+- **Chrome Extension v3.0:** Room Name + Password join UI, silent invite-link room ID parsing, quick emoji reactions, `Alt+Shift+S` re-sync, and live **Stone · Paper · Scissors** overlay alerts.
+
+## Earlier highlights (v2.0–v2.3)
+
+- **Boutique Cinema UI & Themes:** Full-bleed projector-beam screening room backdrop (`web/lobby-bg.jpg`), live room preview, emoji avatar picker, **4 theater themes** (*Obsidian*, *Velvet*, *Midnight*, *35mm Sepia*), and **Happening Now** public rooms directory (`GET /api/rooms`).
+- **Custom Cinema Controls & Audio Studio:** Seek hover preview, reaction heatmap spikes, scene bookmark pins, **Skip Intro (+85s / `S`)**, **Picture & Fit tuning** + **21:9 CinemaScope & 4:3 Classic masks**, radial **Ambilight glow**, PNG snapshots, **Voice Studio** with live spectrum visualizer, noise gate, dialogue clarity EQ, auto-ducking, and Voice FX.
+- **Chat 2.0, Up Next & Extras:** Reactions, reply threads, pins, `||spoiler||`, typing indicators, chat filters, polls with close/winner state, blurred predictions, 12+ slash commands, queue reorder, searchable `.srt/.vtt` cue browser, Continue Watching history, 3×3 Trope Bingo (3 genre packs), soundboard, Snack Break timer, **Night Recap PNG**, QR invites, and `/feedback` Insights Dashboard with CSV export (`FEEDBACK_TOKEN` guarded).
 
 ## Architecture
 
 | Path | Job |
 |---|---|
-| `server/index.js` | Node.js + `ws` room server, scrypt auth, `/api/ice`, `/api/rooms`, `/api/room/:code`, SSRF-safe `/api/oembed`, `/api/feedback` (POST + protected GET/CSV), dynamic Open Graph previews, atomic JSON persistence |
+| `server/index.js` | Node.js + `ws` server (v3.0.0), Room Name + Password resolution, scrypt auth, 10s RPS engine, `/api/ice`, `/api/rooms`, `/api/room/:id`, SSRF-safe `/api/oembed`, `/api/feedback`, OG previews, JSON persistence |
 | `extension/sync.js` | Shared playback sync & drift-correction engine with `getDiagnostics()` |
 | `web/` | Zero-build dark cinema PWA (`index.html`, `feedback.html`, `styles.css`, `app.js`, `qr.js`, `demo.js`, `lobby-bg.jpg`, `icon.svg`, `manifest.json`, `sw.js`) |
-| `extension/` | Chrome/Edge/Brave Manifest V3 extension (v2.1.0) for third-party sites |
-| `android/` | Android WebView browser app with built-in sync agent & Wi-Fi LAN HTTP Range server |
-| `test/smoke.js` | Automated sync engine, QR generator, DOM ID integrity (296 IDs), HTTP/security/feedback/public-rooms, and WebSocket/WebRTC tests |
+| `extension/` | Chrome/Edge/Brave Manifest V3 extension (v3.0.0) |
+| `android/` | Android WebView app (v3.0, `versionCode 30`) with native RPS, share target & tuned `LanFileServer` |
+| `test/` | `smoke.js` + `integration.js` covering sync, QR, 321 DOM IDs, room-name/password routing, RPS 10s engine, 5-user stress, persistence restart, and `FEEDBACK_TOKEN` |
 
 ## Run locally
 
@@ -50,5 +56,7 @@ Open `http://localhost:3000` (and `http://localhost:3000/feedback` for the local
 ## Verify
 
 ```bash
-npm test
+npm run test:all
 ```
+
+Android APKs are built in GitHub Actions via `.github/workflows/apk.yml` when `android/**` is pushed.

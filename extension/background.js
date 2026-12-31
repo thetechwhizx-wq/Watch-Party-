@@ -42,7 +42,9 @@ chrome.runtime.onConnect.addListener(port => {
       ws.onopen = () => {
         ws.send(JSON.stringify({
           t: 'join',
-          room: m.room,
+          room: m.roomId || '',
+          roomName: m.room || '',
+          action: m.roomId ? 'auto' : 'auto',
           name: m.name || 'Guest',
           kind: 'extension',
           clientId,
@@ -57,7 +59,7 @@ chrome.runtime.onConnect.addListener(port => {
       ws.onmessage = e => {
         try {
           const data = JSON.parse(e.data);
-          if (data.t === 'pong' || data.t === 'state' || data.t === 'peers' || data.t === 'reaction-burst' || data.t === 'intermission' || data.t === 'countdown') {
+          if (data.t === 'pong' || data.t === 'state' || data.t === 'peers' || data.t === 'reaction-burst' || data.t === 'intermission' || data.t === 'countdown' || data.t === 'rps' || data.t === 'rps-result') {
             safePost(data);
           } else if (data.t === 'welcome') {
             if (Array.isArray(data.peers)) safePost({ t: 'peers', peers: data.peers });

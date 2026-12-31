@@ -1,6 +1,6 @@
-// Network-first Service Worker for Watch Party v2.0 PWA shell.
+// Network-first Service Worker for Watch Party v3.0 PWA shell.
 // Never caches /api/*, /health, or WebSocket upgrades.
-const CACHE = 'wp-shell-v2.3';
+const CACHE = 'wp-shell-v3.0';
 const SHELL = ['/', '/feedback', '/styles.css', '/app.js', '/qr.js', '/demo.js', '/sync.js', '/lobby-bg.jpg', '/manifest.json', '/icon.svg'];
 
 self.addEventListener('install', event => {

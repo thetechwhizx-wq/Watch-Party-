@@ -10,15 +10,13 @@
   const IS_MOBILE = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
   const REACTIONS = ['😂', '❤️', '😭', '🔥', '😮', '👏'];
   const AVATARS = ['🍿', '🎬', '🎧', '🦊', '🦉', '🐱', '🚀', '🌙', '🎮', '🔥'];
-  const CODE_ADJ = ['amber', 'velvet', 'golden', 'cobalt', 'midnight', 'cinema', 'silver', 'crimson', 'ember', 'quiet', 'lunar', 'nordic'];
-  const CODE_NOUN = ['owl', 'fox', 'reel', 'wolf', 'nova', 'pine', 'wave', 'hawk', 'crow', 'lamp', 'star', 'lounge'];
   const STATUS_LABELS = { none: 'Online', eating: '🍿 Eating', headphones: '🎧 Focused', brb: '⏸ BRB', hyped: '🔥 Hyped' };
   const QUALITY_ORDER = ['ultra', 'high', 'balanced', 'smooth'];
   const PRESETS = {
-    smooth: { maxBitrate: 1000000, scaleDown: 1.5, degradation: 'maintain-framerate', label: 'Smooth (1 Mbps)' },
-    balanced: { maxBitrate: 2200000, scaleDown: 1.25, degradation: 'maintain-framerate', label: 'Balanced (2.2 Mbps)' },
-    high: { maxBitrate: 4500000, scaleDown: 1, degradation: 'maintain-resolution', label: 'High (4.5 Mbps)' },
-    ultra: { maxBitrate: 8000000, scaleDown: 1, degradation: 'maintain-resolution', label: 'Ultra (8 Mbps)' }
+    smooth: { maxBitrate: 900000, startBitrateKbps: 600, maxFps: 24, scaleDown: 1.5, degradation: 'maintain-framerate', label: 'Smooth (0.9 Mbps · 24fps)' },
+    balanced: { maxBitrate: 1800000, startBitrateKbps: 1200, maxFps: 30, scaleDown: 1.25, degradation: 'maintain-framerate', label: 'Balanced (1.8 Mbps · 30fps)' },
+    high: { maxBitrate: 3600000, startBitrateKbps: 2200, maxFps: 30, scaleDown: 1, degradation: 'maintain-framerate', label: 'High (3.6 Mbps · 30fps)' },
+    ultra: { maxBitrate: 6000000, startBitrateKbps: 3500, maxFps: 30, scaleDown: 1, degradation: 'maintain-resolution', label: 'Ultra (6.0 Mbps · 30fps)' }
   };
   const BINGO_PACKS = {
     action: ['Jump scare', 'Plot twist', 'Slow-mo walk', 'Phone dies', 'Villain speech', 'One-liner', 'Car chase', 'Fake-out death', 'Big explosion'],
@@ -39,18 +37,13 @@
     if (!cid) { cid = Math.random().toString(36).slice(2) + Date.now().toString(36); safeSet(sessionStorage, 'wp_client_id', cid); }
     return cid;
   })();
-  const makeRoomCode = () => {
-    const a = CODE_ADJ[Math.floor(Math.random() * CODE_ADJ.length)];
-    const n = CODE_NOUN[Math.floor(Math.random() * CODE_NOUN.length)];
-    const num = 10 + Math.floor(Math.random() * 89);
-    return `${a}-${n}-${num}`;
-  };
 
   // Preserve the rich centered empty stage element so we never destroy its listeners.
   const emptyStageEl = $('emptyStage');
 
-  // Core room state
-  let ws = null, sync = null, myId = null, roomCode = '', myName = '', roomPassword = '', myAvatar = '🍿', myStatus = 'none';
+  // Core room state (roomCode is kept strictly internal for invite URLs/routing; users only see roomDisplayName!)
+  let ws = null, sync = null, myId = null, roomCode = '', roomDisplayName = '', lobbyMode = 'create', lobbyPublicWanted = false;
+  let invitedRoomId = '', myName = '', roomPassword = '', myAvatar = '🍿', myStatus = 'none';
   let myReady = false, myHandRaised = false, isHost = false, peers = [], queue = [], watchlist = [], bookmarks = [], heatmap = [];
   let roomSettings = { hostId: null, title: '', theme: 'obsidian', lockControls: false, autoPauseBuffer: false, hasPassword: false };
   let roomStats = { startedAt: Date.now(), messagesSent: 0, reactionsSent: 0, videosWatched: 0, peakPeers: 1, bookmarksCount: 0, topReactor: null, nights: 1 };
@@ -58,12 +51,13 @@
   let pingTimer = null, statusTimer = null, statsTimer = null, ytPollTimer = null;
   let toastTimer = null, hudTimer = null, fsToastTimer = null, bufferNoticeTimer = null, countdownTimer = null;
   let skipTimerLeft = null, skipTimerRight = null, lastSavedProgressAt = 0, diagTimer = null, lastStreamDiag = '';
-  let controlsIdleTimer = null, typingSentTimer = null, typingStopTimer = null, previewTimer = null;
+  let controlsIdleTimer = null, typingSentTimer = null, typingStopTimer = null;
   let localIsBuffering = false, pausedByAd = false, pausedByBuffer = false;
   let lastShownState = null, lastSysText = '', lastSysAt = 0;
   let tagCurrentTimestamp = false, pendingReply = null, pinnedMsg = null;
   let activeTab = 'chat', pendingChatUnread = 0, pendingDemoAutoStart = false;
   let currentLocalFile = null, fbRating = 5, lastDriftMs = 0;
+  let activeRps = null, rpsTickTimer = null, localRpsResolveTimer = null, myRpsChoice = '', lastRpsRoundId = '';
   const typingPeers = new Map(); // id -> name
   const msgEls = new Map(); // msgId -> DOM element
   const msgDataMap = new Map(); // msgId -> message payload
@@ -82,10 +76,11 @@
   // WebRTC movie streaming
   let activeStream = null, outboundMediaStream = null, outboundMode = null, outboundVideoEl = null;
   const hostPCs = new Map();
-  let viewerPC = null, viewerPendingIce = [], viewerVideoEl = null, viewerDiscTimer = null;
+  let viewerPC = null, viewerPendingIce = [], viewerVideoEl = null, viewerDiscTimer = null, viewerBufTimer = null;
   let viewerTelemetry = { playing: false, time: 0, duration: 0, rate: 1, at: 0 };
   let isSeekingSlider = false;
-  let prevStatsBytes = 0, prevStatsAt = 0, prevLoss = 0, prevRecv = 0, lossStrikes = 0;
+  let prevStatsBytes = 0, prevStatsAt = 0, prevLoss = 0, prevRecv = 0, lossStrikes = 0, healthyStrikes = 0;
+  let prevFramesDropped = 0, prevNackCount = 0, hostScaleOverride = null, relayWarned = false, currentJitterTargetMs = 750;
 
   // Built-in WebRTC Voice + Studio Audio Chain
   let inVoice = false, voiceMuted = false, voiceDeafened = false, pttActive = false, myHeadphones = false;
@@ -251,12 +246,15 @@
       box.hidden = false;
       $('previewStatus').textContent = d.active ? `${d.peers} watching now` : 'Saved room';
       $('previewLock').hidden = !d.hasPassword;
-      $('previewTitle').textContent = d.title || `Room ${d.room}`;
+      $('previewTitle').textContent = d.title || 'Screening Room';
       const bits = [];
       if (d.videoTitle) bits.push(`Now playing: ${d.videoTitle}`);
       if (d.nights > 1) bits.push(`Night #${d.nights}`);
       if (d.lockControls) bits.push('Host controls');
       $('previewMeta').textContent = bits.join(' · ') || 'Ready to start screening together.';
+      if (invitedRoomId && $('roomName') && !document.activeElement?.isSameNode?.($('roomName'))) {
+        $('roomName').value = d.title || '';
+      }
     } catch {
       box.hidden = true;
     }
@@ -392,7 +390,7 @@
   function updateMediaSession(title) {
     if (!('mediaSession' in navigator)) return;
     try {
-      navigator.mediaSession.metadata = new MediaMetadata({ title: title || 'Watch Party', artist: roomSettings.title || `Room ${roomCode}` });
+      navigator.mediaSession.metadata = new MediaMetadata({ title: title || 'Watch Party', artist: roomSettings.title || roomDisplayName || 'Watch Party' });
       navigator.mediaSession.setActionHandler('play', () => {
         if (mode === 'stream-viewer' && activeStream?.canSeek) send({ t: 'host-ctl', action: 'play' });
         else player?.play?.().catch(() => {});
@@ -1019,7 +1017,10 @@
     $('hostBadgePill').hidden = !isHost;
     $('clearChatBtn').hidden = !isHost;
     $('roomLockIcon').hidden = !roomSettings.hasPassword;
-    $('roomTitleText').textContent = roomSettings.title || 'Room';
+    const shownRoomName = roomSettings.title || roomDisplayName || 'Movie Night';
+    roomDisplayName = shownRoomName;
+    if (roomCode && shownRoomName) safeSet(localStorage, 'wp_last_room_name', shownRoomName);
+    $('roomTitleText').textContent = shownRoomName;
     $('lockControls').checked = !!roomSettings.lockControls;
     $('autoPauseBuffer').checked = !!roomSettings.autoPauseBuffer;
     if ($('isPublicRoom')) $('isPublicRoom').checked = !!roomSettings.isPublic;
@@ -1117,6 +1118,8 @@
     clearInterval(ytPollTimer); ytPollTimer = null;
     clearInterval(statsTimer); statsTimer = null;
     clearTimeout(bufferNoticeTimer);
+    clearTimeout(viewerBufTimer);
+    if ($('streamBufferingOverlay')) $('streamBufferingOverlay').hidden = true;
     clearHls();
     if (demoInstance) { try { demoInstance.destroy(); } catch {} demoInstance = null; }
     sync?.detach();
@@ -1128,11 +1131,18 @@
     setStageBadge('');
     $('screen').replaceChildren();
     player = null; viewerVideoEl = null;
-    prevStatsBytes = 0; prevStatsAt = 0; prevLoss = 0; prevRecv = 0; lossStrikes = 0;
+    prevStatsBytes = 0; prevStatsAt = 0; prevLoss = 0; prevRecv = 0; lossStrikes = 0; healthyStrikes = 0;
+    prevFramesDropped = 0; prevNackCount = 0; hostScaleOverride = null; relayWarned = false;
   }
   function revokeObjectUrl() { if (currentObjectUrl) { URL.revokeObjectURL(currentObjectUrl); currentObjectUrl = null; } }
   function closeAllHostPCs() { for (const e of hostPCs.values()) { clearTimeout(e.discTimer); try { e.pc.close(); } catch {} } hostPCs.clear(); }
-  function closeViewerPC() { clearTimeout(viewerDiscTimer); viewerDiscTimer = null; if (viewerPC) { try { viewerPC.close(); } catch {} viewerPC = null; } viewerPendingIce = []; }
+  function closeViewerPC() {
+    clearTimeout(viewerDiscTimer); viewerDiscTimer = null;
+    clearTimeout(viewerBufTimer); viewerBufTimer = null;
+    if ($('streamBufferingOverlay')) $('streamBufferingOverlay').hidden = true;
+    if (viewerPC) { try { viewerPC.close(); } catch {} viewerPC = null; }
+    viewerPendingIce = [];
+  }
 
   function stopStreaming(notifyServer = true) {
     const wasHosting = mode === 'stream-host';
@@ -1147,9 +1157,51 @@
     updateActiveControls();
   }
 
-  // ---------- WebRTC Quality & Stats ----------
+  // ---------- WebRTC Quality, SDP Hints & Adaptive Buffering Recovery ----------
+  function tuneSdpBandwidth(sdp, maxBitrateBps, startKbps) {
+    if (!sdp || typeof sdp !== 'string') return sdp;
+    try {
+      const maxKbps = Math.max(300, Math.round(maxBitrateBps / 1000));
+      const minKbps = Math.max(200, Math.round(Math.min(startKbps || maxKbps * 0.6, maxKbps) * 0.5));
+      const safeStart = Math.max(minKbps, Math.min(maxKbps, Math.round(startKbps || maxKbps * 0.65)));
+      const lines = sdp.split(/\r\n/);
+      const out = [];
+      let inVideo = false;
+      let addedB = false;
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (line.startsWith('m=video ')) {
+          inVideo = true; addedB = false;
+          out.push(line);
+          continue;
+        }
+        if (line.startsWith('m=')) {
+          inVideo = false;
+        }
+        // Drop any old b=AS line in video section so we replace cleanly.
+        if (inVideo && (line.startsWith('b=AS:') || line.startsWith('b=TIAS:'))) continue;
+        out.push(line);
+        if (inVideo && !addedB && line.startsWith('c=IN ')) {
+          out.push(`b=AS:${maxKbps}`);
+          out.push(`b=TIAS:${maxKbps * 1000}`);
+          addedB = true;
+        }
+        if (inVideo && line.startsWith('a=fmtp:')) {
+          const idx = out.length - 1;
+          if (!out[idx].includes('x-google-start-bitrate') && /VP8|VP9|H264|AV1/i.test(sdp)) {
+            out[idx] = `${out[idx]};x-google-min-bitrate=${minKbps};x-google-start-bitrate=${safeStart};x-google-max-bitrate=${maxKbps}`;
+          }
+        }
+      }
+      return out.join('\r\n');
+    } catch {
+      return sdp;
+    }
+  }
+
   function applyVideoQuality(pc, overrideScale = null) {
     const preset = getPreset();
+    const scale = overrideScale ?? hostScaleOverride ?? (IS_MOBILE ? Math.max(preset.scaleDown, 1.5) : preset.scaleDown);
     for (const s of pc.getSenders()) {
       if (s.track?.kind === 'video') {
         try { if ('contentHint' in s.track) s.track.contentHint = 'motion'; } catch {}
@@ -1157,34 +1209,65 @@
           const p = s.getParameters();
           if (!p.encodings || !p.encodings.length) continue;
           p.encodings[0].maxBitrate = preset.maxBitrate;
-          p.encodings[0].scaleResolutionDownBy = overrideScale || (IS_MOBILE ? Math.max(preset.scaleDown, 1.5) : preset.scaleDown);
-          p.degradationPreference = preset.degradation;
+          p.encodings[0].maxFramerate = preset.maxFps || 30;
+          p.encodings[0].scaleResolutionDownBy = scale;
+          if ('priority' in p.encodings[0]) p.encodings[0].priority = 'high';
+          if ('networkPriority' in p.encodings[0]) p.encodings[0].networkPriority = 'high';
+          p.degradationPreference = preset.degradation || 'maintain-framerate';
           s.setParameters(p).catch(() => {});
         } catch {}
       } else if (s.track?.kind === 'audio') {
         try { if ('contentHint' in s.track) s.track.contentHint = 'music'; } catch {}
+        try {
+          const p = s.getParameters();
+          if (p.encodings?.length) {
+            p.encodings[0].maxBitrate = 96000;
+            if ('priority' in p.encodings[0]) p.encodings[0].priority = 'high';
+            s.setParameters(p).catch(() => {});
+          }
+        } catch {}
       }
     }
   }
 
+  function setViewerJitterTarget(targetMs) {
+    if (!viewerPC) return;
+    currentJitterTargetMs = Math.max(500, Math.min(1800, Math.round(targetMs)));
+    try {
+      for (const r of viewerPC.getReceivers()) {
+        if (r.track?.kind === 'video' || r.track?.kind === 'audio') {
+          if ('jitterBufferTarget' in r) r.jitterBufferTarget = currentJitterTargetMs;
+          if ('playoutDelayHint' in r) r.playoutDelayHint = Math.round(currentJitterTargetMs) / 1000;
+        }
+      }
+    } catch {}
+  }
+
   function startStatsMonitor(getPC, direction) {
     clearInterval(statsTimer);
-    prevStatsBytes = 0; prevStatsAt = 0; prevLoss = 0; prevRecv = 0; lossStrikes = 0;
+    prevStatsBytes = 0; prevStatsAt = 0; prevLoss = 0; prevRecv = 0; lossStrikes = 0; healthyStrikes = 0;
+    prevFramesDropped = 0; prevNackCount = 0;
     statsTimer = setInterval(async () => {
       const pc = getPC(); if (!pc || pc.connectionState !== 'connected') return;
       try {
         const stats = await pc.getStats();
-        let bytes = 0, width = 0, height = 0, fps = 0, lost = 0, recv = 0, fracLost = 0, limitReason = '', routeType = '';
+        let bytes = 0, width = 0, height = 0, fps = 0, lost = 0, recv = 0, fracLost = 0;
+        let limitReason = '', routeType = '', framesDropped = 0, nackCount = 0, rttMs = 0;
         stats.forEach(r => {
           if (direction === 'out' && r.type === 'outbound-rtp' && r.kind === 'video') {
             bytes = r.bytesSent || 0; width = r.frameWidth || 0; height = r.frameHeight || 0; fps = Math.round(r.framesPerSecond || 0);
+            nackCount = r.nackCount || 0;
             if (r.qualityLimitationReason && r.qualityLimitationReason !== 'none') limitReason = r.qualityLimitationReason;
           } else if (direction === 'in' && r.type === 'inbound-rtp' && r.kind === 'video') {
             bytes = r.bytesReceived || 0; width = r.frameWidth || 0; height = r.frameHeight || 0; fps = Math.round(r.framesPerSecond || 0);
             lost = r.packetsLost || 0; recv = r.packetsReceived || 0;
+            framesDropped = r.framesDropped || 0; nackCount = r.nackCount || 0;
           } else if (direction === 'out' && r.type === 'remote-inbound-rtp' && r.kind === 'video') {
-            lost = r.packetsLost || 0; if (typeof r.fractionLost === 'number') fracLost = r.fractionLost;
+            lost = r.packetsLost || 0;
+            if (typeof r.fractionLost === 'number') fracLost = r.fractionLost;
+            if (typeof r.roundTripTime === 'number') rttMs = Math.round(r.roundTripTime * 1000);
           } else if (r.type === 'candidate-pair' && r.state === 'succeeded' && r.nominated) {
+            if (typeof r.currentRoundTripTime === 'number' && !rttMs) rttMs = Math.round(r.currentRoundTripTime * 1000);
             const loc = stats.get(r.localCandidateId);
             if (loc?.candidateType === 'relay') routeType = 'relay';
             else if (loc?.candidateType) routeType = 'direct';
@@ -1196,29 +1279,79 @@
           const mbps = ((bytes - prevStatsBytes) * 8) / ((now - prevStatsAt) / 1000) / 1e6;
           if (Number.isFinite(mbps)) mbpsText = ` · ${mbps.toFixed(1)} Mbps`;
         }
-        prevStatsBytes = bytes; prevStatsAt = now;
-        if (direction === 'out' && (fracLost > 0.04 || limitReason === 'cpu')) {
-          lossStrikes++;
-          if (lossStrikes >= 2) {
-            lossStrikes = 0;
-            if (limitReason === 'cpu') {
-              for (const e of hostPCs.values()) applyVideoQuality(e.pc, 2);
-              toast('Encoder busy — lowered resolution for smoother video');
-            } else {
-              const idx = QUALITY_ORDER.indexOf($('streamQuality').value);
-              if (idx >= 0 && idx < QUALITY_ORDER.length - 1) {
-                const lower = QUALITY_ORDER[idx + 1];
-                $('streamQuality').value = lower;
-                for (const e of hostPCs.values()) applyVideoQuality(e.pc);
-                toast(`Network busy — stepped down to ${PRESETS[lower].label}`);
+        const deltaDrop = prevStatsAt > 0 ? Math.max(0, framesDropped - prevFramesDropped) : 0;
+        const deltaLost = prevStatsAt > 0 ? Math.max(0, lost - prevLoss) : 0;
+        const deltaRecv = prevStatsAt > 0 ? Math.max(0, recv - prevRecv) : 0;
+        const inLossPct = deltaRecv > 0 ? deltaLost / (deltaRecv + deltaLost) : 0;
+        const deltaNack = prevStatsAt > 0 ? Math.max(0, nackCount - prevNackCount) : 0;
+
+        prevStatsBytes = bytes; prevStatsAt = now; prevFramesDropped = framesDropped; prevNackCount = nackCount;
+        prevLoss = lost; prevRecv = recv;
+
+        if (routeType === 'relay' && !relayWarned) {
+          relayWarned = true;
+          toast('Relayed stream detected — for zero buffering, try "Both Have the File".');
+        }
+
+        // Viewer adaptive jitter buffer: expand smoothly on Wi-Fi hiccups, shrink when clean.
+        if (direction === 'in') {
+          if (inLossPct > 0.03 || deltaDrop >= 8 || deltaNack >= 15) {
+            lossStrikes++; healthyStrikes = 0;
+            if (currentJitterTargetMs < 1500) setViewerJitterTarget(currentJitterTargetMs + 250);
+          } else {
+            lossStrikes = 0; healthyStrikes++;
+            if (healthyStrikes >= 8 && currentJitterTargetMs > 750) {
+              healthyStrikes = 0;
+              setViewerJitterTarget(currentJitterTargetMs - 150);
+            }
+          }
+        }
+
+        // Host adaptive bitrate & resolution step-down + recovery back up when clean!
+        if (direction === 'out') {
+          const congested = fracLost > 0.03 || limitReason === 'cpu' || limitReason === 'bandwidth' || deltaNack >= 20;
+          if (congested) {
+            lossStrikes++; healthyStrikes = 0;
+            if (lossStrikes >= 2) {
+              lossStrikes = 0;
+              if (limitReason === 'cpu') {
+                hostScaleOverride = Math.min(2.0, (hostScaleOverride || getPreset().scaleDown) + 0.5);
+                for (const e of hostPCs.values()) applyVideoQuality(e.pc, hostScaleOverride);
+                toast('Encoder busy — lowered resolution to stop buffering');
+              } else {
+                const idx = QUALITY_ORDER.indexOf($('streamQuality').value);
+                if (idx >= 0 && idx < QUALITY_ORDER.length - 1) {
+                  const lower = QUALITY_ORDER[idx + 1];
+                  $('streamQuality').value = lower;
+                  hostScaleOverride = null;
+                  for (const e of hostPCs.values()) applyVideoQuality(e.pc);
+                  toast(`Optimizing stream → ${PRESETS[lower].label}`);
+                }
+              }
+            }
+          } else {
+            lossStrikes = 0; healthyStrikes++;
+            if (healthyStrikes >= 8 && (hostScaleOverride || fracLost < 0.005)) {
+              healthyStrikes = 0;
+              if (hostScaleOverride && hostScaleOverride > getPreset().scaleDown) {
+                hostScaleOverride = Math.max(getPreset().scaleDown, hostScaleOverride - 0.25);
+                if (hostScaleOverride <= getPreset().scaleDown) hostScaleOverride = null;
+                for (const e of hostPCs.values()) applyVideoQuality(e.pc, hostScaleOverride);
               }
             }
           }
-        } else lossStrikes = 0;
-        prevLoss = lost; prevRecv = recv;
+        }
+
         if (width && height) {
-          const tags = [routeType ? `(${routeType})` : '', limitReason ? `· ${limitReason} limit` : '', fracLost > 0.01 ? `· ${Math.round(fracLost * 100)}% loss` : ''].filter(Boolean).join(' ');
-          lastStreamDiag = `${width}×${height}${fps ? ` @ ${fps}fps` : ''}${mbpsText}${tags ? ` ${tags}` : ''}`;
+          const tags = [
+            routeType === 'relay' ? 'relayed — try Both Have File' : routeType ? 'direct' : '',
+            rttMs ? `${rttMs}ms` : '',
+            limitReason ? `${limitReason} limit` : '',
+            direction === 'in' && inLossPct > 0.02 ? `${Math.round(inLossPct * 100)}% loss` : '',
+            direction === 'out' && fracLost > 0.01 ? `${Math.round(fracLost * 100)}% loss` : '',
+            direction === 'in' && currentJitterTargetMs > 850 ? `buf ${(currentJitterTargetMs / 1000).toFixed(1)}s` : ''
+          ].filter(Boolean).join(' · ');
+          lastStreamDiag = `${width}×${height}${fps ? ` @ ${fps}fps` : ''}${mbpsText}${tags ? ` (${tags})` : ''}`;
           $('streamStats').hidden = false; $('streamStats').textContent = `Live: ${lastStreamDiag}`;
         }
       } catch {}
@@ -1435,7 +1568,7 @@
     if (iceRestart && prev && prev.pc.connectionState !== 'closed') pc = prev.pc;
     else {
       if (prev) { try { prev.pc.close(); } catch {} hostPCs.delete(viewerId); }
-      pc = new RTCPeerConnection({ iceServers });
+      pc = new RTCPeerConnection({ iceServers, iceCandidatePoolSize: 4 });
       hostPCs.set(viewerId, { pc, pendingIce: [], restarted: false });
       for (const track of outboundMediaStream.getTracks()) pc.addTrack(track, outboundMediaStream);
       pc.onicecandidate = e => { if (e.candidate) send({ t: 'signal', to: viewerId, data: { type: 'ice', candidate: e.candidate } }); };
@@ -1446,15 +1579,18 @@
           applyVideoQuality(pc); setSyncPill('Streaming live', 'live', true); startStatsMonitor(() => pc, 'out');
         } else if (pc.connectionState === 'disconnected' && entry && !entry.restarted) {
           clearTimeout(entry.discTimer);
-          entry.discTimer = setTimeout(() => { if (pc.connectionState === 'disconnected' && !entry.restarted) { entry.restarted = true; toast('Reconnecting stream…'); hostCreateOffer(viewerId, true); } }, 4000);
+          entry.discTimer = setTimeout(() => { if (pc.connectionState === 'disconnected' && !entry.restarted) { entry.restarted = true; toast('Reconnecting stream…'); hostCreateOffer(viewerId, true); } }, 3500);
         } else if (pc.connectionState === 'failed') {
           if (entry) clearTimeout(entry.discTimer); setSyncPill('P2P blocked', 'bad', true); if (entry?.pc === pc) hostPCs.delete(viewerId);
         } else if (pc.connectionState === 'closed' && entry?.pc === pc) { clearTimeout(entry.discTimer); hostPCs.delete(viewerId); }
       };
     }
     try {
+      const preset = getPreset();
       const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
-      await pc.setLocalDescription(offer);
+      const tunedSdp = tuneSdpBandwidth(offer.sdp, preset.maxBitrate, preset.startBitrateKbps);
+      try { await pc.setLocalDescription({ type: offer.type, sdp: tunedSdp }); }
+      catch { await pc.setLocalDescription(offer); }
       send({ t: 'signal', to: viewerId, data: { type: 'offer', sdp: pc.localDescription } });
       sendStreamTelemetry();
     } catch (err) { setSyncPill('Stream error', 'bad', true); toast(`Stream error: ${err.message}`); }
@@ -1476,13 +1612,13 @@
     $('fileWarn').hidden = true; stopStreaming(true); closeViewerPC(); clearStage(); sharedUrl = null;
     await refreshIce();
     const v = document.createElement('video');
-    v.controls = true; v.playsInline = true; v.preload = 'auto';
+    v.controls = true; v.playsInline = true; v.preload = 'auto'; v.disableRemotePlayback = true;
     v.setAttribute('playsinline', ''); v.setAttribute('webkit-playsinline', '');
     if (typeof v.captureStream !== 'function' && typeof v.mozCaptureStream !== 'function') {
-      showEmptyStage(); $('fileWarn').hidden = false; $('fileWarn').textContent = 'iOS Safari cannot host captureStream(). Use Android/Desktop Chrome or "Both Have the File".'; return;
+      showEmptyStage(); $('fileWarn').hidden = false; $('fileWarn').textContent = 'iOS Safari cannot host live file streaming. Use Android/Desktop Chrome or "Both Have the File".'; return;
     }
     currentLocalFile = file; currentMediaKey = `${file.name}_${file.size}`;
-    if (/\.(mkv|avi|wmv|flv)$/i.test(file.name)) { $('fileWarn').hidden = false; $('fileWarn').textContent = 'Note: .mkv/.avi files often play silently on mobile. MP4 (H.264 + AAC) works everywhere.'; }
+    if (/\.(mkv|avi|wmv|flv)$/i.test(file.name)) { $('fileWarn').hidden = false; $('fileWarn').textContent = 'Note: .mkv/.avi files often play silently on mobile. MP4 (H.264 + AAC) works smoothly everywhere.'; }
     currentObjectUrl = URL.createObjectURL(file); v.src = currentObjectUrl;
     if (currentSubRawVtt) { player = v; applyCurrentSubtitles(); }
     $('screen').append(v); player = v; outboundVideoEl = v; mode = 'stream-host'; outboundMode = 'file';
@@ -1501,7 +1637,9 @@
     v.addEventListener('timeupdate', () => saveProgress(v.currentTime));
     v.addEventListener('pause', () => saveProgress(v.currentTime, true));
     await v.play().catch(() => {});
-    const stream = typeof v.captureStream === 'function' ? v.captureStream() : v.mozCaptureStream();
+    // Cap captureStream at 30fps so 60fps/4K files don't overload WebRTC encoder & cause buffering.
+    const capFps = IS_MOBILE ? 24 : (getPreset().maxFps || 30);
+    const stream = typeof v.captureStream === 'function' ? v.captureStream(capFps) : v.mozCaptureStream(capFps);
     if (!stream || !stream.getTracks().length) { $('fileWarn').hidden = false; $('fileWarn').textContent = 'Press play on the video first, then retry.'; stopStreaming(false); return; }
     outboundMediaStream = stream;
     for (const ev of ['play', 'pause', 'seeked', 'ratechange', 'loadedmetadata']) v.addEventListener(ev, sendStreamTelemetry);
@@ -1509,6 +1647,7 @@
     clearInterval(statusTimer); statusTimer = setInterval(sendStreamTelemetry, 600);
     send({ t: 'stream-start', mode: 'file', title: file.name, duration: Number.isFinite(v.duration) ? v.duration : 0 });
     for (const p of peers) if (p.id !== myId) hostCreateOffer(p.id);
+    toast('Keep this tab visible while streaming so frames stay smooth.');
   }
 
   async function startScreenShare() {
@@ -1516,7 +1655,7 @@
     if (!navigator.mediaDevices?.getDisplayMedia || IS_MOBILE) { $('screenWarn').hidden = false; $('screenWarn').textContent = 'Tab sharing is desktop-only. On mobile, use the Watch Party APK.'; return; }
     await refreshIce();
     let media;
-    try { media = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 30, max: 60 } }, audio: true }); }
+    try { media = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 30, max: 30 } }, audio: true }); }
     catch (err) { if (err?.name !== 'NotAllowedError') { $('screenWarn').hidden = false; $('screenWarn').textContent = err.message; } return; }
     stopStreaming(true); closeViewerPC(); clearStage(); sharedUrl = null;
     outboundMediaStream = media; outboundMode = 'screen'; mode = 'stream-host';
@@ -1535,10 +1674,33 @@
     if (!info || info.hostId === myId) return;
     if (mode === 'stream-host') stopStreaming(false);
     clearStage(); sharedUrl = null; mode = 'stream-viewer'; activeStream = info;
+    currentJitterTargetMs = 750;
     viewerTelemetry = { playing: false, time: 0, duration: info.duration || 0, rate: 1, at: Date.now() };
     const v = document.createElement('video');
-    v.playsInline = true; v.autoplay = true; v.volume = Number($('rVol').value) || 1; v.muted = false;
+    v.playsInline = true; v.autoplay = true; v.disableRemotePlayback = true;
+    v.volume = Number($('rVol').value) || 1; v.muted = false;
     v.setAttribute('playsinline', ''); v.setAttribute('webkit-playsinline', '');
+    v.addEventListener('waiting', () => {
+      clearTimeout(viewerBufTimer);
+      viewerBufTimer = setTimeout(() => {
+        if (mode === 'stream-viewer' && $('streamBufferingOverlay')) {
+          $('streamBufferingOverlay').hidden = false;
+          if (currentJitterTargetMs < 1500) setViewerJitterTarget(currentJitterTargetMs + 250);
+        }
+      }, 1100);
+    });
+    v.addEventListener('stalled', () => {
+      clearTimeout(viewerBufTimer);
+      viewerBufTimer = setTimeout(() => {
+        if (mode === 'stream-viewer' && $('streamBufferingOverlay')) $('streamBufferingOverlay').hidden = false;
+      }, 1300);
+    });
+    const clearBuf = () => {
+      clearTimeout(viewerBufTimer);
+      if ($('streamBufferingOverlay')) $('streamBufferingOverlay').hidden = true;
+    };
+    v.addEventListener('playing', clearBuf);
+    v.addEventListener('canplay', clearBuf);
     $('screen').append(v); viewerVideoEl = v; player = v;
     updateMediaSession(info.title);
     setStageBadge(`LIVE · ${info.hostName}: ${info.title}`); setSyncPill('Connecting…', 'warn', true);
@@ -1565,12 +1727,12 @@
     await refreshIce();
     let pc = viewerPC;
     if (!pc || pc.connectionState === 'closed' || pc.connectionState === 'failed') {
-      closeViewerPC(); pc = new RTCPeerConnection({ iceServers }); viewerPC = pc;
+      closeViewerPC(); pc = new RTCPeerConnection({ iceServers, iceCandidatePoolSize: 4 }); viewerPC = pc;
       const inbound = new MediaStream();
       pc.ontrack = e => {
         try {
-          if (e.receiver && 'jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 1200;
-          if (e.receiver && 'playoutDelayHint' in e.receiver) e.receiver.playoutDelayHint = 1.0;
+          if (e.receiver && 'jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = currentJitterTargetMs;
+          if (e.receiver && 'playoutDelayHint' in e.receiver) e.receiver.playoutDelayHint = currentJitterTargetMs / 1000;
         } catch {}
         viewerVideoEl.srcObject = (e.streams && e.streams[0]) ? e.streams[0] : (inbound.addTrack(e.track), inbound);
         applyMovieBoost(viewerVideoEl);
@@ -1585,19 +1747,35 @@
       clearTimeout(viewerDiscTimer); viewerDiscTimer = null;
       pc.onconnectionstatechange = () => {
         if (pc !== viewerPC) return;
-        if (pc.connectionState === 'connected') { clearTimeout(viewerDiscTimer); setSyncPill('Live P2P', 'live', true); startStatsMonitor(() => viewerPC, 'in'); }
-        else if (pc.connectionState === 'connecting') setSyncPill('Connecting…', 'warn', true);
-        else if (pc.connectionState === 'disconnected') {
+        if (pc.connectionState === 'connected') {
           clearTimeout(viewerDiscTimer);
-          viewerDiscTimer = setTimeout(() => { if (pc === viewerPC && pc.connectionState === 'disconnected') send({ t: 'stream-request', iceRestart: true }); }, 4000);
-        } else if (pc.connectionState === 'failed') { clearTimeout(viewerDiscTimer); setSyncPill('Stream blocked — Retry', 'bad', true); }
+          setSyncPill('Live P2P', 'live', true);
+          startStatsMonitor(() => viewerPC, 'in');
+          if ($('streamBufferingOverlay')) $('streamBufferingOverlay').hidden = true;
+        } else if (pc.connectionState === 'connecting') {
+          setSyncPill('Connecting…', 'warn', true);
+        } else if (pc.connectionState === 'disconnected') {
+          clearTimeout(viewerDiscTimer);
+          viewerDiscTimer = setTimeout(() => { if (pc === viewerPC && pc.connectionState === 'disconnected') send({ t: 'stream-request', iceRestart: true }); }, 3500);
+        } else if (pc.connectionState === 'failed') {
+          clearTimeout(viewerDiscTimer);
+          setSyncPill('Stream blocked — Retry', 'bad', true);
+          if ($('streamBufferingOverlay')) {
+            $('bufTitle').textContent = 'Connection dropped';
+            $('bufSub').textContent = 'Tap Retry Connection, or switch to Both Have the File for lossless sync.';
+            $('streamBufferingOverlay').hidden = false;
+          }
+        }
       };
     }
     try {
       await pc.setRemoteDescription(new RTCSessionDescription(sdp));
       while (viewerPendingIce.length) await pc.addIceCandidate(viewerPendingIce.shift()).catch(() => {});
       const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
+      const preset = getPreset();
+      const tunedSdp = tuneSdpBandwidth(answer.sdp, preset.maxBitrate, preset.startBitrateKbps);
+      try { await pc.setLocalDescription({ type: answer.type, sdp: tunedSdp }); }
+      catch { await pc.setLocalDescription(answer); }
       send({ t: 'signal', to: fromId, data: { type: 'answer', sdp: pc.localDescription } });
     } catch (err) { setSyncPill('Stream failed', 'bad', true); toast(`Stream error: ${err.message}`); }
   }
@@ -1948,8 +2126,8 @@
       const barH = Math.max(38, Math.round(h * 0.065));
       g.fillStyle = 'rgba(8,10,14,0.84)'; g.fillRect(0, h - barH, w, barH);
       g.fillStyle = '#f5c451'; g.font = `700 ${Math.round(barH * 0.44)}px "Plus Jakarta Sans", system-ui, sans-serif`;
-      g.fillText(`Watch Party · ${roomSettings.title || `Room ${roomCode}`} · ${fmtTime(currentVideoTime())}`, 20, h - Math.round(barH * 0.32));
-      const a = document.createElement('a'); a.download = `watchparty-${roomCode}-${Math.round(currentVideoTime())}s.png`; a.href = c.toDataURL('image/png'); a.click();
+      g.fillText(`Watch Party · ${roomSettings.title || roomDisplayName || 'Movie Night'} · ${fmtTime(currentVideoTime())}`, 20, h - Math.round(barH * 0.32));
+      const a = document.createElement('a'); a.download = `watchparty-${Math.round(currentVideoTime())}s.png`; a.href = c.toDataURL('image/png'); a.click();
       toast('Snapshot saved as PNG!');
     } catch { toast('Cannot capture cross-origin video frames.'); }
   }
@@ -1995,9 +2173,9 @@
     g.fillStyle = '#f5c451'; g.font = '700 16px "JetBrains Mono", monospace';
     g.fillText(`WATCH PARTY  ·  NIGHT #${roomStats.nights || 1}`, 48, 66);
     g.fillStyle = '#f4f5f8'; g.font = '800 38px "Plus Jakarta Sans", system-ui, sans-serif';
-    g.fillText(roomSettings.title || `Room ${roomCode}`, 48, 114);
+    g.fillText(roomSettings.title || roomDisplayName || 'Movie Night', 48, 114);
     g.fillStyle = '#a4aec2'; g.font = '500 17px "Plus Jakarta Sans", system-ui, sans-serif';
-    g.fillText(`Screening code: ${roomCode}  ·  ${new Date().toLocaleDateString()}`, 48, 146);
+    g.fillText(`Screening room  ·  ${new Date().toLocaleDateString()}`, 48, 146);
 
     const cards = [
       ['MESSAGES', String(roomStats.messagesSent || 0)],
@@ -2025,7 +2203,7 @@
     const st = sync?.getStatus?.() || {};
     const wsState = ws ? ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'][ws.readyState] || '?' : 'NONE';
     box.textContent = [
-      `WS: ${wsState} · Room: ${roomCode || '-'} · Peers: ${peers.length}`,
+      `WS: ${wsState} · Room: ${roomDisplayName || '-'} · Peers: ${peers.length}`,
       `Sync: mode=${mode} seq=${st.seq || 0} rtt=${st.rttMs ?? '-'}ms offset=${st.offsetMs ?? 0}ms`,
       `Stream: ${lastStreamDiag || (mode.startsWith('stream') ? 'negotiating…' : 'inactive')}`,
       `Voice: ${inVoice ? `active (${voicePCs.size} peers, fx=${$('voiceFx').value})` : 'off'}`,
@@ -2034,13 +2212,14 @@
   }
 
   function openInviteModal() {
-    const url = `${location.origin}/?room=${encodeURIComponent(roomCode)}`;
-    $('inviteCodeBig').textContent = roomCode;
+    const url = roomCode ? `${location.origin}/?room=${encodeURIComponent(roomCode)}` : location.origin;
+    const rname = roomSettings.title || roomDisplayName || 'Movie Night';
+    $('inviteRoomNameBig').textContent = rname;
     $('inviteUrlInput').value = url;
     $('invitePwdNote').hidden = !roomSettings.hasPassword;
-    const msg = encodeURIComponent(`Join my Watch Party room "${roomCode}": ${url}`);
+    const msg = encodeURIComponent(`Join my Watch Party "${rname}": ${url}`);
     $('waShareLink').href = `https://wa.me/?text=${msg}`;
-    $('tgShareLink').href = `https://t.me/share/url?url=${encodeURIComponent(url)}&text=${encodeURIComponent(`Join Watch Party room "${roomCode}"`)}`;
+    $('tgShareLink').href = `https://t.me/share/url?url=${encodeURIComponent(url)}&text=${encodeURIComponent(`Join Watch Party "${rname}"`)}`;
     if (typeof window.renderQrSvg === 'function') {
       const svg = window.renderQrSvg(url, 192);
       $('inviteQrWrap').innerHTML = svg || '';
@@ -2067,9 +2246,18 @@
       clearTimeout(wakeTimer); $('wakeBanner').hidden = true;
       reconnectAttempts = 0; setConn('ok', 'Connected');
       send({
-        t: 'join', room: roomCode, name: myName, kind: 'web', clientId: CLIENT_ID,
-        avatar: myAvatar, avatarColor: hashColor(myName),
-        password: roomPassword, initialPassword: roomPassword
+        t: 'join',
+        room: roomCode || '',
+        roomName: roomDisplayName || '',
+        action: roomCode ? 'auto' : lobbyMode,
+        name: myName,
+        kind: 'web',
+        clientId: CLIENT_ID,
+        avatar: myAvatar,
+        avatarColor: hashColor(myName),
+        password: roomPassword,
+        initialPassword: lobbyMode === 'create' ? roomPassword : '',
+        isPublic: lobbyMode === 'create' && !roomPassword ? lobbyPublicWanted : undefined
       });
       ensureSync().ping();
     };
@@ -2080,7 +2268,19 @@
         case 'join-error': leaveRoom(); $('lobbyError').hidden = false; $('lobbyError').textContent = m.message || 'Could not join room.'; break;
         case 'kicked': leaveRoom(); $('lobbyError').hidden = false; $('lobbyError').textContent = `Removed from room by ${m.byName || 'host'}.`; break;
         case 'welcome':
-          myId = m.id; peers = m.peers || []; roomSettings = m.settings || roomSettings;
+          myId = m.id;
+          if (m.room) {
+            roomCode = m.room;
+            safeSet(localStorage, 'wp_last_room', roomCode);
+            history.replaceState(null, '', `?room=${encodeURIComponent(roomCode)}`);
+            $('extInvite').textContent = `${location.origin}/?room=${encodeURIComponent(roomCode)}`;
+          }
+          peers = m.peers || []; roomSettings = m.settings || roomSettings;
+          if (roomSettings.title) {
+            roomDisplayName = roomSettings.title;
+            safeSet(localStorage, 'wp_last_room_name', roomDisplayName);
+            $('roomTitleText').textContent = roomDisplayName;
+          }
           queue = m.queue || []; watchlist = m.watchlist || []; bookmarks = m.bookmarks || []; heatmap = m.heatmap || [];
           pinnedMsg = m.pinnedMsg || null;
           if (m.stats) roomStats = m.stats;
@@ -2088,6 +2288,7 @@
           if (m.bingoPack && BINGO_PACKS[m.bingoPack]) bingoPack = m.bingoPack;
           if (m.nights) $('nightBadge').textContent = `Night #${m.nights}`;
           if (m.intermissionUntil) applyIntermission(m.intermissionUntil);
+          if (m.rps) applyRpsState(m.rps, false);
           activeStream = m.stream || null;
           if (m.subtitle?.vtt) { currentSubRawVtt = m.subtitle.vtt; currentSubName = m.subtitle.name || 'Subtitles'; subOffsetSec = 0; }
           renderPeers(); renderQueue(); renderWatchlist(); renderBookmarks(); renderBingo(); renderPinned();
@@ -2101,6 +2302,8 @@
           else if (pendingDemoAutoStart) { pendingDemoAutoStart = false; startDemoReel(); }
           if (m.state) sync?.receive(m.state);
           break;
+        case 'rps': applyRpsState(m.rps, false); break;
+        case 'rps-result': applyRpsState(m.rps, true); break;
         case 'peers': peers = m.peers || []; if (m.settings) roomSettings = m.settings; if (m.stream) activeStream = m.stream; renderPeers(); break;
         case 'queue': queue = m.queue || []; renderQueue(); if (activeTab !== 'queue' && queue.length) $('tabQueueBadge').hidden = false; break;
         case 'watchlist': watchlist = m.watchlist || []; renderWatchlist(); break;
@@ -2182,25 +2385,59 @@
     };
   }
 
-  function enterRoom(forcedCode = null, autoDemo = false) {
+  function enterRoom(opts = {}) {
+    const forcedId = typeof opts === 'string' ? opts : (opts.roomId || '');
+    const forcedName = typeof opts === 'string' ? '' : (opts.roomName || '');
+    const autoDemo = typeof opts === 'object' ? !!opts.autoDemo : false;
+    const reqMode = typeof opts === 'object' && opts.mode ? opts.mode : lobbyMode;
+
     $('lobbyError').hidden = true;
     myName = $('name').value.trim() || 'Guest';
     safeSet(localStorage, 'wp_name', myName);
     safeSet(localStorage, 'wp_avatar', myAvatar);
-    roomCode = forcedCode || $('code').value.trim() || makeRoomCode();
-    roomPassword = $('roomPwd').value || '';
-    safeSet(localStorage, 'wp_last_room', roomCode);
+
+    const typedName = $('roomName')?.value.trim() || '';
+    roomPassword = $('roomPwd')?.value || '';
+    lobbyPublicWanted = !!$('lobbyPublicCheck')?.checked;
+    lobbyMode = reqMode;
+
+    if (forcedId) {
+      roomCode = forcedId;
+      roomDisplayName = forcedName || typedName || 'Movie Night';
+    } else if (reqMode === 'join') {
+      if (invitedRoomId) {
+        roomCode = invitedRoomId;
+        roomDisplayName = typedName || $('previewTitle')?.textContent || 'Movie Night';
+      } else {
+        if (!typedName) {
+          $('lobbyError').hidden = false;
+          $('lobbyError').textContent = 'Enter the room name (or open an invite link from your friend).';
+          $('roomName')?.focus();
+          return;
+        }
+        roomCode = '';
+        roomDisplayName = typedName;
+      }
+    } else {
+      roomCode = '';
+      roomDisplayName = forcedName || typedName || 'Movie Night';
+    }
+
+    if (roomCode) safeSet(localStorage, 'wp_last_room', roomCode);
+    safeSet(localStorage, 'wp_last_room_name', roomDisplayName);
     pendingDemoAutoStart = !!autoDemo;
-    history.replaceState(null, '', `?room=${encodeURIComponent(roomCode)}`);
+    if (roomCode) history.replaceState(null, '', `?room=${encodeURIComponent(roomCode)}`);
+    else history.replaceState(null, '', location.pathname);
 
     intentionallyLeft = false; reconnectAttempts = 0; myReady = false;
     $('readyBtn').classList.remove('active'); $('readyBtn').setAttribute('aria-pressed', 'false'); $('readyBtn').textContent = 'Ready';
-    $('roomCode').textContent = roomCode;
-    $('extInvite').textContent = `${location.origin}/?room=${encodeURIComponent(roomCode)}`;
+    $('roomTitleText').textContent = roomDisplayName;
+    $('extInvite').textContent = roomCode ? `${location.origin}/?room=${encodeURIComponent(roomCode)}` : location.origin;
     $('lobby').hidden = true; $('room').hidden = false;
     $('log').replaceChildren(); $('unreadBadge').hidden = true; $('matchBanner').hidden = true;
     lastSysText = ''; lastShownState = null; pendingReply = null; $('replyBar').hidden = true;
     msgEls.clear(); msgDataMap.clear(); pollEls.clear(); predEls.clear(); typingPeers.clear(); renderTyping();
+    resetRpsUi();
     renderPeers(); renderQueue(); renderWatchlist(); renderBookmarks(); renderBingo(); switchTab('chat'); showEmptyStage();
 
     if (!navigator.mediaDevices?.getDisplayMedia || IS_MOBILE) {
@@ -2223,6 +2460,7 @@
     clearInterval(intermissionTimer); clearInterval(ambilightTimer); ambilightTimer = null;
     clearInterval(diagTimer); diagTimer = null; lastStreamDiag = '';
     clearTimeout(skipTimerLeft); clearTimeout(skipTimerRight); clearTimeout(controlsIdleTimer);
+    resetRpsUi();
     $('ambilightGlow').classList.remove('active'); $('ambilightGlow').style.background = '';
     $('room').classList.remove('lights-off', 'theater');
     $('intermissionOverlay').hidden = true;
@@ -2239,7 +2477,45 @@
     roomSettings = { hostId: null, title: '', theme: 'obsidian', lockControls: false, autoPauseBuffer: false, hasPassword: false };
     locallyMutedPeers.clear(); peerVolumes.clear(); typingPeers.clear();
     $('room').hidden = true; $('lobby').hidden = false;
+    invitedRoomId = '';
     history.replaceState(null, '', location.pathname);
+    refreshRejoinChip();
+  }
+
+  // ---------- Lobby Mode Switcher (Create vs Join — Zero Room Codes!) ----------
+  function setLobbyMode(next) {
+    lobbyMode = next === 'join' ? 'join' : 'create';
+    const isCreate = lobbyMode === 'create';
+    $('lobbyTabCreate').classList.toggle('active', isCreate);
+    $('lobbyTabCreate').setAttribute('aria-selected', String(isCreate));
+    $('lobbyTabJoin').classList.toggle('active', !isCreate);
+    $('lobbyTabJoin').setAttribute('aria-selected', String(!isCreate));
+    $('lobbyCardTitle').textContent = isCreate ? 'Start a screening room' : (invitedRoomId ? 'Join invited room' : 'Join a friend’s room');
+    $('lobbyCardSub').textContent = isCreate
+      ? 'Name your room and set a password to keep it private.'
+      : (invitedRoomId ? 'Enter your name and the password (if set) to hop right in.' : 'Enter the exact room name & password your friend shared.');
+    $('roomNameLabel').textContent = isCreate ? 'Room name' : 'Room name';
+    $('roomName').placeholder = isCreate ? 'e.g. Friday Movie Night' : 'Same name your friend created';
+    $('roomPwdLabel').textContent = isCreate ? 'Password (optional)' : 'Room password (if locked)';
+    $('roomPwd').placeholder = isCreate ? 'Keep it private' : 'Leave blank if unlocked';
+    $('lobbyPublicRow').hidden = !isCreate;
+    $('lobbySubmitBtn').textContent = isCreate ? 'Create Room' : 'Join Room';
+    $('lobbyHintLine').textContent = isCreate
+      ? 'Friends join with the same room name & password — or one invite link.'
+      : 'Tip: You can also tap a live room under Happening Now.';
+    $('lobbyError').hidden = true;
+  }
+
+  function refreshRejoinChip() {
+    const lastId = safeGet(localStorage, 'wp_last_room');
+    const lastName = safeGet(localStorage, 'wp_last_room_name');
+    if (lastId && !invitedRoomId) {
+      $('rejoinBtn').hidden = false;
+      $('rejoinLabel').textContent = `Rejoin: ${lastName || 'Last room'}`;
+      $('rejoinBtn').onclick = () => enterRoom({ roomId: lastId, roomName: lastName || 'Movie Night', mode: 'join' });
+    } else {
+      $('rejoinBtn').hidden = true;
+    }
   }
 
   // ---------- UI Wiring ----------
@@ -2274,23 +2550,25 @@
     $('avatarPickBtn').setAttribute('aria-expanded', String(open));
   };
   if (IS_MOBILE && $('streamQuality')) $('streamQuality').value = 'smooth';
-  $('code').value = new URLSearchParams(location.search).get('room') || '';
-  if ($('code').value) fetchRoomPreview($('code').value);
-  $('code').addEventListener('input', () => { clearTimeout(previewTimer); previewTimer = setTimeout(() => fetchRoomPreview($('code').value), 350); });
-  $('genCodeBtn').onclick = () => { const c = makeRoomCode(); $('code').value = c; fetchRoomPreview(c); };
 
-  const lastRoom = safeGet(localStorage, 'wp_last_room');
-  if (lastRoom && !$('code').value) {
-    $('rejoinBtn').hidden = false; $('rejoinLabel').textContent = `Rejoin recent room: ${lastRoom}`;
-    $('rejoinBtn').onclick = () => enterRoom(lastRoom);
+  invitedRoomId = new URLSearchParams(location.search).get('room') || '';
+  if (invitedRoomId) {
+    setLobbyMode('join');
+    fetchRoomPreview(invitedRoomId);
+  } else {
+    setLobbyMode('create');
   }
-  $('createBtn').onclick = () => enterRoom(makeRoomCode());
-  $('join').onclick = () => enterRoom();
-  $('lobbyDemoBtn').onclick = () => enterRoom(makeRoomCode(), true);
-  $('quickDemoJoinBtn').onclick = () => enterRoom(makeRoomCode(), true);
+  refreshRejoinChip();
+
+  $('lobbyTabCreate').onclick = () => { invitedRoomId = ''; $('lobbyPreview').hidden = true; setLobbyMode('create'); };
+  $('lobbyTabJoin').onclick = () => setLobbyMode('join');
+  $('lobbySubmitBtn').onclick = () => enterRoom({ mode: lobbyMode });
+  $('lobbyDemoBtn').onclick = () => enterRoom({ roomName: 'Demo Theater', autoDemo: true, mode: 'create' });
+  $('quickDemoJoinBtn').onclick = () => enterRoom({ roomName: 'Demo Theater', autoDemo: true, mode: 'create' });
   $('playDemoBtn').onclick = startDemoReel;
-  $('code').onkeydown = e => { if (e.key === 'Enter') enterRoom(); };
-  $('name').onkeydown = e => { if (e.key === 'Enter') $('code').focus(); };
+  $('roomName').onkeydown = e => { if (e.key === 'Enter') $('roomPwd').focus(); };
+  $('roomPwd').onkeydown = e => { if (e.key === 'Enter') enterRoom({ mode: lobbyMode }); };
+  $('name').onkeydown = e => { if (e.key === 'Enter') $('roomName').focus(); };
   $('brandHomeBtn').onclick = leaveRoom;
   $('leave').onclick = leaveRoom;
 
@@ -2320,14 +2598,21 @@
 
   // Modals
   $('closeInviteBtn').onclick = () => { $('inviteModal').hidden = true; };
-  $('copyCodeBtn').onclick = () => navigator.clipboard?.writeText(roomCode).then(() => toast('Room code copied!'));
+  $('copyRoomNameBtn').onclick = () => navigator.clipboard?.writeText(roomSettings.title || roomDisplayName || 'Movie Night').then(() => toast('Room name copied!'));
   $('copyInviteBtn').onclick = () => navigator.clipboard?.writeText($('inviteUrlInput').value).then(() => toast('Invite link copied!'));
   $('nativeShareBtn').onclick = () => {
-    const url = `${location.origin}/?room=${encodeURIComponent(roomCode)}`;
-    if (navigator.share) navigator.share({ title: `Watch Party — ${roomCode}`, text: 'Join my screening room!', url }).catch(() => {});
+    const url = roomCode ? `${location.origin}/?room=${encodeURIComponent(roomCode)}` : location.origin;
+    const rname = roomSettings.title || roomDisplayName || 'Movie Night';
+    if (navigator.share) navigator.share({ title: `Watch Party — ${rname}`, text: 'Join my screening room!', url }).catch(() => {});
     else navigator.clipboard?.writeText(url).then(() => toast('Invite link copied!'));
   };
-  $('copyInviteExt').onclick = () => navigator.clipboard?.writeText(`${location.origin}/?room=${encodeURIComponent(roomCode)}`).then(() => toast('Invite link copied!'));
+  $('copyInviteExt').onclick = () => navigator.clipboard?.writeText(roomCode ? `${location.origin}/?room=${encodeURIComponent(roomCode)}` : location.origin).then(() => toast('Invite link copied!'));
+  if ($('bufRetryBtn')) {
+    $('bufRetryBtn').onclick = () => {
+      if ($('streamBufferingOverlay')) $('streamBufferingOverlay').hidden = true;
+      if (activeStream) { setSyncPill('Reconnecting…', 'warn', true); send({ t: 'stream-request', iceRestart: true }); }
+    };
+  }
 
   const openMixer = () => { closeAllPopovers(); $('mixerModal').hidden = false; $('mixerToggleBtn').setAttribute('aria-expanded', 'true'); populateOutputDevices(); renderPerPeerVols(); updateDiagBox(); };
   $('mixerToggleBtn').onclick = openMixer;
@@ -2715,9 +3000,9 @@
         const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'pub-room-chip';
         const nm = document.createElement('span'); nm.textContent = rm.title || rm.room;
         const cnt = document.createElement('span'); cnt.className = 'pub-room-count'; cnt.textContent = `${rm.peers} live`;
-        btn.title = rm.videoTitle ? `Watching: ${rm.videoTitle}` : `Join room ${rm.room}`;
+        btn.title = rm.videoTitle ? `Watching: ${rm.videoTitle}` : `Join ${rm.title || 'room'}`;
         btn.append(nm, cnt);
-        btn.onclick = () => enterRoom(rm.room);
+        btn.onclick = () => enterRoom({ roomId: rm.room, roomName: rm.title || 'Movie Night', mode: 'join' });
         list.append(btn);
       }
     } catch { wrap.hidden = true; }
@@ -2791,6 +3076,7 @@
     { cmd: '/time', desc: 'Post current timestamp' },
     { cmd: '/ready', desc: 'Toggle ready status' },
     { cmd: '/hand', desc: 'Raise or lower hand' },
+    { cmd: '/rps', desc: 'Play Stone · Paper · Scissors (10s)' },
     { cmd: '/skip', desc: 'Skip intro (+85s)' },
     { cmd: '/break', desc: 'Snack break (/break 5)' },
     { cmd: '/theme', desc: 'obsidian | velvet | midnight | sepia' },
@@ -2831,6 +3117,7 @@
     if (cmd === '/time') { postOrLocalChat('check out this moment', Math.floor(currentVideoTime())); return true; }
     if (cmd === '/ready') { $('readyBtn').click(); return true; }
     if (cmd === '/hand') { $('raiseHandBtn')?.click(); return true; }
+    if (cmd === '/rps') { startRpsRound(); switchTab('play'); return true; }
     if (cmd === '/skip') { $('ccSkipIntroBtn')?.click(); return true; }
     if (cmd === '/break') { const m = Math.min(30, Math.max(1, parseInt(arg, 10) || 5)); if (ws && ws.readyState === 1) send({ t: 'intermission', minutes: m }); else applyIntermission(Date.now() + m * 60000, myName || 'You'); return true; }
     if (cmd === '/theme' && ['obsidian', 'velvet', 'midnight', 'sepia'].includes(arg.toLowerCase())) { applyTheme(arg.toLowerCase()); send({ t: 'room-meta', theme: arg.toLowerCase() }); return true; }
@@ -2942,8 +3229,225 @@
   };
   setInterval(syncLockBadge, 1200);
 
+  // ---------- v3.0 Stone · Paper · Scissors (10s Decider) ----------
+  const RPS_META = {
+    stone: { emoji: '✊', label: 'Stone' },
+    paper: { emoji: '✋', label: 'Paper' },
+    scissors: { emoji: '✌️', label: 'Scissors' }
+  };
+  const rpsBeatsLocal = (a, b) =>
+    (a === 'stone' && b === 'scissors') ||
+    (a === 'scissors' && b === 'paper') ||
+    (a === 'paper' && b === 'stone');
+
+  function resetRpsUi() {
+    clearInterval(rpsTickTimer); rpsTickTimer = null;
+    clearTimeout(localRpsResolveTimer); localRpsResolveTimer = null;
+    activeRps = null; myRpsChoice = ''; lastRpsRoundId = '';
+    if ($('rpsIdleWrap')) $('rpsIdleWrap').hidden = false;
+    if ($('rpsPlayWrap')) $('rpsPlayWrap').hidden = true;
+    if ($('rpsResultWrap')) $('rpsResultWrap').hidden = true;
+    if ($('rpsTimerPill')) { $('rpsTimerPill').hidden = true; $('rpsTimerPill').classList.remove('urgent'); }
+    if ($('rpsToastBanner')) $('rpsToastBanner').hidden = true;
+    if ($('rpsSub')) $('rpsSub').textContent = 'Play Stone · Paper · Scissors — 10 seconds to pick. Winner chooses what to watch!';
+    document.querySelectorAll('.rps-choice-btn').forEach(b => { b.classList.remove('picked'); b.disabled = false; });
+  }
+
+  function renderRpsPickedChips(rps) {
+    const box = $('rpsPickedChips'); if (!box) return;
+    box.replaceChildren();
+    const pickedSet = new Set(rps.pickedIds || []);
+    const list = rps.isLocal
+      ? [{ id: myId || 'local', name: myName || 'You' }, { id: 'house-bot', name: 'House Bot' }]
+      : (peers.length ? peers : [{ id: myId || 'local', name: myName || 'You' }]);
+    for (const p of list) {
+      const chip = document.createElement('span');
+      const done = pickedSet.has(p.id);
+      chip.className = done ? 'rps-chip done' : 'rps-chip';
+      chip.textContent = done ? `${p.name} · Picked ✓` : `${p.name} · Thinking…`;
+      box.append(chip);
+    }
+  }
+
+  function resolveLocalRps() {
+    if (!activeRps || !activeRps.isLocal || activeRps.status !== 'picking') return;
+    clearInterval(rpsTickTimer); rpsTickTimer = null;
+    clearTimeout(localRpsResolveTimer); localRpsResolveTimer = null;
+    const opts = ['stone', 'paper', 'scissors'];
+    const botChoice = opts[Math.floor(Math.random() * opts.length)];
+    const picks = [{ id: 'house-bot', name: 'House Bot', choice: botChoice }];
+    if (myRpsChoice) picks.unshift({ id: myId || 'local', name: myName || 'You', choice: myRpsChoice });
+
+    let outcome = 'draw', winners = [], winningChoice = null, headline = "It's a draw! Rematch?";
+    if (!myRpsChoice) {
+      outcome = 'win';
+      winners = [picks[0]];
+      winningChoice = botChoice;
+      headline = 'House Bot wins — time ran out!';
+    } else if (myRpsChoice !== botChoice) {
+      outcome = 'win';
+      if (rpsBeatsLocal(myRpsChoice, botChoice)) {
+        winners = [{ id: myId || 'local', name: myName || 'You', choice: myRpsChoice }];
+        winningChoice = myRpsChoice;
+        headline = `${myName || 'You'} wins — you get to decide!`;
+      } else {
+        winners = [{ id: 'house-bot', name: 'House Bot', choice: botChoice }];
+        winningChoice = botChoice;
+        headline = 'House Bot wins — try again!';
+      }
+    }
+    applyRpsState({
+      id: activeRps.id,
+      status: 'result',
+      startedBy: myName || 'You',
+      picks, winners, winningChoice, outcome, headline,
+      isLocal: true
+    }, true);
+  }
+
+  function startRpsCountdown(rps) {
+    clearInterval(rpsTickTimer);
+    const total = Math.max(1000, (rps.endsAt || Date.now() + 10000) - (rps.startedAt || Date.now()));
+    const tick = () => {
+      if (!activeRps || activeRps.id !== rps.id || activeRps.status !== 'picking') {
+        clearInterval(rpsTickTimer); rpsTickTimer = null; return;
+      }
+      const leftMs = Math.max(0, rps.endsAt - Date.now());
+      const leftSec = Math.ceil(leftMs / 1000);
+      const pct = Math.max(0, Math.min(100, (leftMs / total) * 100));
+      const pill = $('rpsTimerPill');
+      if (pill) {
+        pill.hidden = false;
+        pill.textContent = `${leftSec}s`;
+        pill.classList.toggle('urgent', leftSec <= 3);
+      }
+      const fill = $('rpsProgressFill');
+      if (fill) {
+        fill.style.width = `${pct}%`;
+        fill.classList.toggle('urgent', leftSec <= 3);
+      }
+      if ($('rpsToastBanner') && !$('rpsToastBanner').hidden) {
+        $('rpsBannerText').textContent = `Stone · Paper · Scissors — ${leftSec}s left!`;
+      }
+      if (leftMs <= 0) {
+        clearInterval(rpsTickTimer); rpsTickTimer = null;
+        if (rps.isLocal) resolveLocalRps();
+      }
+    };
+    tick();
+    rpsTickTimer = setInterval(tick, 120);
+  }
+
+  function applyRpsState(rps, isResult = false) {
+    if (!rps) return;
+    if (rps.id !== lastRpsRoundId) {
+      lastRpsRoundId = rps.id;
+      myRpsChoice = '';
+      document.querySelectorAll('.rps-choice-btn').forEach(b => { b.classList.remove('picked'); b.disabled = false; });
+    }
+    activeRps = rps;
+
+    if (rps.status === 'picking') {
+      $('rpsIdleWrap').hidden = true;
+      $('rpsResultWrap').hidden = true;
+      $('rpsPlayWrap').hidden = false;
+      $('rpsSub').textContent = `${rps.startedBy || 'Someone'} started a round — pick before time runs out!`;
+      renderRpsPickedChips(rps);
+      startRpsCountdown(rps);
+      if (activeTab !== 'play') {
+        $('rpsToastBanner').hidden = false;
+        $('rpsBannerText').textContent = 'Stone · Paper · Scissors — 10s to pick!';
+      } else {
+        $('rpsToastBanner').hidden = true;
+      }
+    } else if (rps.status === 'result' || isResult) {
+      clearInterval(rpsTickTimer); rpsTickTimer = null;
+      if ($('rpsTimerPill')) { $('rpsTimerPill').hidden = true; $('rpsTimerPill').classList.remove('urgent'); }
+      $('rpsIdleWrap').hidden = true;
+      $('rpsPlayWrap').hidden = true;
+      $('rpsResultWrap').hidden = false;
+      $('rpsToastBanner').hidden = true;
+      $('rpsSub').textContent = rps.outcome === 'win' ? 'Round complete — winner decides!' : 'Round complete!';
+      $('rpsHeadline').textContent = rps.headline || 'Round complete!';
+
+      const list = $('rpsRevealList'); list.replaceChildren();
+      const winIds = new Set((rps.winners || []).map(w => w.id));
+      for (const p of (rps.picks || [])) {
+        const row = document.createElement('div');
+        row.className = winIds.has(p.id) ? 'rps-reveal-row winner' : 'rps-reveal-row';
+        const nm = document.createElement('span');
+        nm.textContent = winIds.has(p.id) ? `👑 ${p.name}` : p.name;
+        const ch = document.createElement('span');
+        ch.className = 'rps-reveal-choice';
+        const meta = RPS_META[p.choice] || { emoji: '—', label: p.choice };
+        ch.textContent = `${meta.emoji} ${meta.label}`;
+        row.append(nm, ch);
+        list.append(row);
+      }
+      if (rps.outcome === 'win') {
+        spawnConfetti();
+        playSynthSfx('cheer');
+        toast(rps.headline);
+      } else {
+        toast(rps.headline || "It's a draw!");
+      }
+    }
+  }
+
+  function startRpsRound() {
+    switchTab('play');
+    if (ws && ws.readyState === 1 && peers.length >= 2) {
+      send({ t: 'rps-start' });
+    } else {
+      // Solo or offline preview mode: 10-second live countdown against House Bot!
+      clearTimeout(localRpsResolveTimer);
+      const now = Date.now();
+      const round = {
+        id: `local-${now}`,
+        status: 'picking',
+        startedBy: myName || 'You',
+        startedAt: now,
+        endsAt: now + 10000,
+        pickedIds: ['house-bot'],
+        pickedNames: ['House Bot'],
+        isLocal: true
+      };
+      applyRpsState(round, false);
+      localRpsResolveTimer = setTimeout(resolveLocalRps, 10050);
+      toast(ws && ws.readyState === 1 ? 'Solo practice vs House Bot (10s)!' : 'Playing offline vs House Bot (10s)!');
+    }
+  }
+
+  if ($('rpsStartBtn')) $('rpsStartBtn').onclick = startRpsRound;
+  if ($('rpsAgainBtn')) $('rpsAgainBtn').onclick = startRpsRound;
+  if ($('emptyRpsBtn')) $('emptyRpsBtn').onclick = startRpsRound;
+  if ($('rpsBannerPlayBtn')) $('rpsBannerPlayBtn').onclick = () => { $('rpsToastBanner').hidden = true; switchTab('play'); };
+
+  document.querySelectorAll('.rps-choice-btn').forEach(btn => {
+    btn.onclick = () => {
+      if (!activeRps || activeRps.status !== 'picking') return;
+      const choice = btn.dataset.rps;
+      if (!choice) return;
+      myRpsChoice = choice;
+      document.querySelectorAll('.rps-choice-btn').forEach(b => b.classList.toggle('picked', b === btn));
+      const meta = RPS_META[choice];
+      toast(`Locked in ${meta.emoji} ${meta.label}!`);
+      if (activeRps.isLocal) {
+        if (!activeRps.pickedIds.includes(myId || 'local')) activeRps.pickedIds.push(myId || 'local');
+        renderRpsPickedChips(activeRps);
+        clearTimeout(localRpsResolveTimer);
+        localRpsResolveTimer = setTimeout(resolveLocalRps, 550);
+      } else {
+        send({ t: 'rps-pick', choice });
+      }
+    };
+  });
+
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && player && Number.isFinite(player.currentTime)) saveProgress(player.currentTime, true);
+    if (document.hidden) {
+      if (player && Number.isFinite(player.currentTime)) saveProgress(player.currentTime, true);
+      if (mode === 'stream-host') toast('Tip: keep this tab active so friends do not buffer.');
+    }
     if (!document.hidden && !$('room').hidden) {
       awake();
       if (!ws || ws.readyState === WebSocket.CLOSED) connect();
